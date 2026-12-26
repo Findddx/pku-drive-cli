@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/v*']
   pull_request:
 
 concurrency:
@@ -18,9 +18,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -30,3 +32,63 @@ jobs:
         run: CGO_ENABLED=0 go test ./...
       - name: Check patch whitespace
         run: git diff --check
+
+  package:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Test with the release toolchain
+        run: CGO_ENABLED=0 go test ./...
+      - name: Exercise downloads on removable volume filesystems
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y dosfstools exfatprogs ntfs-3g
+          work=$(mktemp -d)
+          go test -c -o "$work/download.test" ./internal/download
+          mkdir "$work/volume"
+          trap 'if mountpoint -q "$work/volume"; then sudo umount "$work/volume"; fi' EXIT
+          for fs in vfat exfat ntfs-3g; do
+            img="$work/$fs.img"
+            truncate -s 128M "$img"
+            case "$fs" in
+              vfat) mkfs.vfat -F 32 "$img" ;;
+              exfat) mkfs.exfat "$img" ;;
+              ntfs-3g) mkntfs -F -Q "$img" ;;
+            esac
+            sudo mount -t "$fs" -o "loop,uid=$(id -u),gid=$(id -g),umask=0022" "$img" "$work/volume"
+            mountpoint "$work/volume"
+            stat -f -c %T "$work/volume"
+            TMPDIR="$work/volume" "$work/download.test" -test.v \
+              -test.run '^TestLocalTarget(RemainsBoundAfterParentRenameAndReplacement|NoReplacePreservesRacingDestination)$'
+            sudo umount "$work/volume"
+          done
+      - name: Build and verify release packages
+        run: |
+          config=$(mktemp -d)
+          install -m 0600 packaging/object-pin.json "$config/object-pin.json"
+          PACKAGE_PIN_FILE="$config/object-pin.json" make package
+          (cd dist && sha256sum -c SHA256SUMS)
+          version=${GITHUB_REF_NAME#release/v}
+          test "$(./bin/pku-drive version --json | jq -r .version)" = "$version"
+          dpkg-deb -x "dist/pku-drive-cli_${version}-1_amd64.deb" "$config/deb"
+          mkdir "$config/tar"
+          tar -xzf "dist/pku-drive-cli-$version-linux-amd64.tar.gz" --strip-components=1 -C "$config/tar"
+          cmp bin/pku-drive "$config/deb/usr/bin/pku-drive"
+          cmp bin/pku-drive "$config/tar/usr/local/bin/pku-drive"
+          for format in deb tar; do
+            cmp packaging/object-pin.json "$config/$format/etc/pku-drive-cli/object-pin.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-amd64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
