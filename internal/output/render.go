@@ -2,6 +2,7 @@
 package output
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -92,30 +93,31 @@ func redactValue(key string, value any) any {
 		return "[REDACTED]"
 	}
 	var generic any
-	if err := json.Unmarshal(encoded, &generic); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&generic); err != nil {
 		return "[REDACTED]"
 	}
 	return redactGeneric(generic)
 }
 
+// The decoded copy is private to the renderer. Reuse it for large tree reports.
 func redactGeneric(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
-		clean := make(map[string]any, len(typed))
 		for key, nested := range typed {
 			if sensitiveKey(key) {
-				clean[key] = "[REDACTED]"
+				typed[key] = "[REDACTED]"
 			} else {
-				clean[key] = redactGeneric(nested)
+				typed[key] = redactGeneric(nested)
 			}
 		}
-		return clean
+		return typed
 	case []any:
-		clean := make([]any, len(typed))
 		for index, nested := range typed {
-			clean[index] = redactGeneric(nested)
+			typed[index] = redactGeneric(nested)
 		}
-		return clean
+		return typed
 	case string:
 		return RedactMessage(typed)
 	default:
@@ -123,9 +125,10 @@ func redactGeneric(value any) any {
 	}
 }
 
+var keySeparators = strings.NewReplacer("_", "", "-", "", " ", "")
+
 func sensitiveKey(key string) bool {
-	compact := strings.ToLower(key)
-	compact = strings.NewReplacer("_", "", "-", "", " ", "").Replace(compact)
+	compact := keySeparators.Replace(strings.ToLower(key))
 	if compact == "code" || compact == "state" || compact == "codeverifier" || compact == "errordescription" || compact == "linkid" {
 		return true
 	}

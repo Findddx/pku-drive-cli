@@ -434,10 +434,13 @@ func runTreeGet(ctx context.Context, renderer *output.Renderer, deps Dependencie
 	result, err := deps.GetTree(ctx, positionals[0], positionals[1], overwrite, jobs, progress)
 	if err != nil {
 		output.AbortProgress(progress)
-		return renderErrorFields(renderer, err, treeGetFields(result))
+		return renderErrorFields(renderer, err, treeFields("downloads", result.Downloads, result.Skipped))
 	}
 	progress.Finished()
-	return renderSuccess(renderer, "get", treeGetFields(result), treeLines("Downloaded", "No files to download.", result.Downloads, result.Skipped))
+	if renderer.JSON {
+		return renderSuccess(renderer, "get", treeFields("downloads", result.Downloads, result.Skipped), "")
+	}
+	return renderSuccess(renderer, "get", nil, treeLines("Downloaded", "No files to download.", result.Downloads, result.Skipped))
 }
 
 func runTreePut(ctx context.Context, renderer *output.Renderer, deps Dependencies,
@@ -449,25 +452,29 @@ func runTreePut(ctx context.Context, renderer *output.Renderer, deps Dependencie
 	result, err := deps.PutTree(ctx, positionals[0], positionals[1], overwrite, jobs, progress)
 	if err != nil {
 		output.AbortProgress(progress)
-		return renderErrorFields(renderer, err, treePutFields(result))
+		return renderErrorFields(renderer, err, treeFields("uploads", result.Uploads, result.Skipped))
 	}
 	progress.Finished()
-	return renderSuccess(renderer, "put", treePutFields(result), treeLines("Uploaded", "No files to upload.", result.Uploads, result.Skipped))
+	if renderer.JSON {
+		return renderSuccess(renderer, "put", treeFields("uploads", result.Uploads, result.Skipped), "")
+	}
+	return renderSuccess(renderer, "put", nil, treeLines("Uploaded", "No files to upload.", result.Uploads, result.Skipped))
 }
 
 // treeLines renders the multi-line human output shared by both tree commands.
-func treeLines[T any](verb, empty string, completed []T, skipped []SkippedItem) string {
+func treeLines[T GetResult | PutResult](verb, empty string, completed []T, skipped []SkippedItem) string {
+	safePath := func(path string) string { return output.TerminalText(output.RedactMessage(path)) }
 	lines := make([]string, 0, len(completed)+len(skipped))
 	for _, item := range completed {
 		switch result := any(item).(type) {
 		case GetResult:
-			lines = append(lines, verb+": "+output.TerminalText(result.LocalPath))
+			lines = append(lines, verb+": "+safePath(result.LocalPath))
 		case PutResult:
-			lines = append(lines, verb+": "+output.TerminalText(result.RemotePath))
+			lines = append(lines, verb+": "+safePath(result.RemotePath))
 		}
 	}
 	for _, item := range skipped {
-		lines = append(lines, "Skipped: "+output.TerminalText(item.Path)+" ("+output.TerminalText(item.Reason)+")")
+		lines = append(lines, "Skipped: "+safePath(item.Path)+" ("+output.TerminalText(item.Reason)+")")
 	}
 	if len(lines) == 0 {
 		return empty
@@ -475,28 +482,14 @@ func treeLines[T any](verb, empty string, completed []T, skipped []SkippedItem) 
 	return strings.Join(lines, "\n")
 }
 
-func treeGetFields(result TreeGetResult) map[string]any {
-	downloads := result.Downloads
-	if downloads == nil {
-		downloads = make([]GetResult, 0)
+func treeFields[T GetResult | PutResult](key string, completed []T, skipped []SkippedItem) map[string]any {
+	if completed == nil {
+		completed = []T{}
 	}
-	skipped := result.Skipped
 	if skipped == nil {
-		skipped = make([]SkippedItem, 0)
+		skipped = []SkippedItem{}
 	}
-	return map[string]any{"downloads": downloads, "skipped": skipped}
-}
-
-func treePutFields(result TreePutResult) map[string]any {
-	uploads := result.Uploads
-	if uploads == nil {
-		uploads = make([]PutResult, 0)
-	}
-	skipped := result.Skipped
-	if skipped == nil {
-		skipped = make([]SkippedItem, 0)
-	}
-	return map[string]any{"uploads": uploads, "skipped": skipped}
+	return map[string]any{key: completed, "skipped": skipped}
 }
 
 func renderErrorFields(renderer *output.Renderer, err error, fields map[string]any) int {

@@ -213,6 +213,18 @@ func TestRendererJSONFailureRedactsEveryAbsoluteURL(t *testing.T) {
 	}
 }
 
+func TestLargeReportPreservesNumbersAndDoesNotMutateCaller(t *testing.T) {
+	var stdout bytes.Buffer
+	entry := map[string]any{"size": int64(9007199254740993), "access_token": "fake-secret"}
+	err := output.NewRenderer(&stdout, io.Discard, true).Success("get", map[string]any{"downloads": []any{entry}}, "")
+	if err != nil || !strings.Contains(stdout.String(), `"size":9007199254740993`) || strings.Contains(stdout.String(), "fake-secret") {
+		t.Fatalf("output=%q err=%v", stdout.String(), err)
+	}
+	if entry["access_token"] != "fake-secret" {
+		t.Fatal("renderer changed the caller's data")
+	}
+}
+
 func TestRendererFailureFieldsJSONShapeAndRedaction(t *testing.T) {
 	// Mutation caught: emitting structured failure fields unredacted, letting
 	// them override the envelope keys, or diverging from the Failure contract.

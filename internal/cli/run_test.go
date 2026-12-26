@@ -953,6 +953,20 @@ func TestRunTreePutJSONAndHuman(t *testing.T) {
 	})
 }
 
+func TestTreeHumanOutputEscapesAndRedactsPaths(t *testing.T) {
+	deps := treeDependencies(new(calls))
+	deps.GetTree = func(context.Context, string, string, bool, int, upload.Progress) (cli.TreeGetResult, error) {
+		return cli.TreeGetResult{
+			Downloads: []cli.GetResult{{LocalPath: "/dst/data\x1b[31m\n.csv"}},
+			Skipped:   []cli.SkippedItem{{Path: "token=fake-secret", Reason: "exists"}},
+		}, nil
+	}
+	code, stdout, stderr := run(t, []string{"get", "--recursive", "/d", "/dst"}, deps)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, `data\x1B[31m\x0A.csv`) || strings.Contains(stdout, "fake-secret") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
 func TestRunTreeJobsFlagForms(t *testing.T) {
 	for _, args := range [][]string{
 		{"get", "--recursive", "/a/b", "./dst", "--jobs", "4"},
