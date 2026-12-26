@@ -357,14 +357,14 @@ func TestDependenciesFromServicesMapsGetAndDelete(t *testing.T) {
 
 func TestDownloadDestinationDirectoryAndTrailingSlashRules(t *testing.T) {
 	directory := t.TempDir()
-	got, err := downloadDestination(directory, "报告.tsv")
+	got, err := download.ResolveDestination(directory, "报告.tsv")
 	if err != nil || got != filepath.Join(directory, "报告.tsv") {
 		t.Fatalf("destination=%q err=%v", got, err)
 	}
-	if _, err := downloadDestination(filepath.Join(directory, "missing")+string(filepath.Separator), "report.tsv"); apperr.ExitCode(err) != 6 {
+	if _, err := download.ResolveDestination(filepath.Join(directory, "missing")+string(filepath.Separator), "report.tsv"); apperr.ExitCode(err) != 6 {
 		t.Fatalf("missing directory err=%v", err)
 	}
-	if _, err := downloadDestination(directory, "../escape"); apperr.ExitCode(err) != 6 {
+	if _, err := download.ResolveDestination(directory, "../escape"); apperr.ExitCode(err) != 6 {
 		t.Fatalf("unsafe remote name err=%v", err)
 	}
 }

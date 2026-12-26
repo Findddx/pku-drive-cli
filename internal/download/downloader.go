@@ -49,6 +49,28 @@ type Downloader struct {
 // NewDownloader constructs a download coordinator.
 func NewDownloader(api API) *Downloader { return &Downloader{API: api} }
 
+// ResolveDestination appends a safe remote basename when the CLI destination
+// is an existing directory. A trailing slash requires an existing directory.
+func ResolveDestination(localPath, remoteName string) (string, error) {
+	if localPath == "" || strings.IndexByte(localPath, 0) >= 0 {
+		return "", apperr.Wrap(apperr.Local, "download", "invalid local destination", errors.New("local path is empty or invalid"))
+	}
+	info, err := os.Lstat(localPath)
+	if err == nil && info.IsDir() {
+		if remoteName == "" || remoteName == "." || remoteName == ".." || strings.ContainsRune(remoteName, filepath.Separator) || strings.IndexByte(remoteName, 0) >= 0 {
+			return "", apperr.Wrap(apperr.Local, "download", "invalid remote file name", errors.New("remote name cannot be used locally"))
+		}
+		return filepath.Join(localPath, remoteName), nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", apperr.Wrap(apperr.Local, "download", "inspect local destination", err)
+	}
+	if errors.Is(err, os.ErrNotExist) && strings.HasSuffix(localPath, string(filepath.Separator)) {
+		return "", apperr.Wrap(apperr.Local, "download", "local destination directory does not exist", err)
+	}
+	return localPath, nil
+}
+
 // Get downloads item to the exact localPath. The temporary file requests 0600
 // in the destination directory. Some volumes synthesize permissions from mount
 // options. Only verified downloads are installed at the requested path.

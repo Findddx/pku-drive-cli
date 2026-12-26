@@ -5,9 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/Findddx/pku-drive-cli/internal/anyshare"
 	"github.com/Findddx/pku-drive-cli/internal/apperr"
@@ -196,7 +194,7 @@ func dependenciesFromServices(services dependencyServices) cli.Dependencies {
 			if err != nil {
 				return cli.GetResult{}, err
 			}
-			destination, err := downloadDestination(localPath, item.Name)
+			destination, err := download.ResolveDestination(localPath, item.Name)
 			if err != nil {
 				return cli.GetResult{}, err
 			}
@@ -244,26 +242,6 @@ func dependenciesFromServices(services dependencyServices) cli.Dependencies {
 			return services.manager.Logout(ctx, localOnly)
 		},
 	}
-}
-
-func downloadDestination(localPath, remoteName string) (string, error) {
-	if localPath == "" || strings.IndexByte(localPath, 0) >= 0 {
-		return "", apperr.Wrap(apperr.Local, "download", "invalid local destination", errors.New("local path is empty or invalid"))
-	}
-	info, err := os.Lstat(localPath)
-	if err == nil && info.IsDir() {
-		if remoteName == "" || remoteName == "." || remoteName == ".." || filepath.Base(remoteName) != remoteName || strings.IndexByte(remoteName, 0) >= 0 {
-			return "", apperr.Wrap(apperr.Local, "download", "invalid remote file name", errors.New("remote name cannot be used locally"))
-		}
-		return filepath.Join(localPath, remoteName), nil
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", apperr.Wrap(apperr.Local, "download", "inspect local destination", err)
-	}
-	if errors.Is(err, os.ErrNotExist) && strings.HasSuffix(localPath, string(filepath.Separator)) {
-		return "", apperr.Wrap(apperr.Local, "download", "local destination directory does not exist", err)
-	}
-	return localPath, nil
 }
 
 func itemResult(item anyshare.Item) cli.ItemResult {

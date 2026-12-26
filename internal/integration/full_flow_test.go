@@ -2413,7 +2413,11 @@ func newRuntime(t *testing.T, f *fixture) testRuntime {
 			if err != nil {
 				return cli.GetResult{}, err
 			}
-			result, err := downloader.Get(ctx, item, localPath, overwrite, progress)
+			destination, err := download.ResolveDestination(localPath, item.Name)
+			if err != nil {
+				return cli.GetResult{}, err
+			}
+			result, err := downloader.Get(ctx, item, destination, overwrite, progress)
 			if err != nil {
 				return cli.GetResult{}, err
 			}
