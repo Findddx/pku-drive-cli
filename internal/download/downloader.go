@@ -49,9 +49,9 @@ type Downloader struct {
 // NewDownloader constructs a download coordinator.
 func NewDownloader(api API) *Downloader { return &Downloader{API: api} }
 
-// Get downloads item to the exact localPath. The transfer is written to a
-// mode-0600 temporary file in the destination directory and becomes visible
-// only after size and optional MD5 verification succeed.
+// Get downloads item to the exact localPath. The temporary file requests 0600
+// in the destination directory. Some volumes synthesize permissions from mount
+// options. Only verified downloads are installed at the requested path.
 func (d *Downloader) Get(ctx context.Context, item anyshare.Item, localPath string, overwrite bool, progress Progress) (result Result, returnErr error) {
 	if ctx == nil {
 		ctx = context.Background()

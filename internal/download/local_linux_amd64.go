@@ -3,6 +3,7 @@
 package download
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -21,19 +22,19 @@ const (
 	atEmptyPath       = 0x1000
 	atSymlinkFollow   = 0x400
 	atFDCWD           = -100
+	renameNoReplace   = 1
 	renameExchange    = 2
 	sysRenameat2AMD64 = 316
 	randomNameBytes   = 16
 	randomNameTries   = 128
 )
 
-// Filesystem type magic numbers (see statfs(2)) for filesystems that do not
-// present trustworthy POSIX permission bits: they may ignore the mode requested
-// at creation and/or chmod, reporting a fixed default such as 0755 instead.
+// Some mounts synthesize permission bits, ignoring the requested creation mode.
 const (
-	filesystemMagicFUSEBLK = 0x65735546 // fuseblk (ntfs-3g and other FUSE block drivers)
-	filesystemMagicVFAT    = 0x4d44     // vfat / msdos
-	filesystemMagicEXFAT   = 0x2011BAB0 // exfat
+	filesystemMagicFUSE  = 0x65735546 // shared by fuseblk and ordinary FUSE
+	filesystemMagicNTFS3 = 0x7366746e
+	filesystemMagicVFAT  = 0x4d44
+	filesystemMagicEXFAT = 0x2011BAB0
 )
 
 var (
@@ -49,10 +50,12 @@ type localLinuxOps struct {
 	mkdirat        func(int, string, uint32) error
 	fstat          func(int, *syscall.Stat_t) error
 	statfs         func(int, *syscall.Statfs_t) error
+	isFuseblk      func(int) bool
 	close          func(int) error
 	fsync          func(int) error
 	unlinkat       func(int, string) error
 	linkFD         func(int, int, string) error
+	renameNew      func(int, string, int, string) error
 	renameExchange func(int, string, int, string) error
 }
 
@@ -62,10 +65,12 @@ var hostLocalLinuxOps = localLinuxOps{
 	mkdirat:        syscall.Mkdirat,
 	fstat:          syscall.Fstat,
 	statfs:         syscall.Fstatfs,
+	isFuseblk:      isFuseblk,
 	close:          syscall.Close,
 	fsync:          syscall.Fsync,
 	unlinkat:       syscall.Unlinkat,
 	linkFD:         linkFileDescriptor,
+	renameNew:      renameat2NoReplace,
 	renameExchange: renameat2Exchange,
 }
 
@@ -124,10 +129,6 @@ type downloadTarget struct {
 	ops       localLinuxOps
 	random    io.Reader
 	closed    bool
-	// modeEnforced records whether the filesystem backing directory presents
-	// trustworthy POSIX modes. It is computed once per target so every
-	// temporary-file validation in a download applies the same policy.
-	modeEnforced bool
 }
 
 // DestinationRoot binds an existing local directory for a group of relative
@@ -200,7 +201,7 @@ func newDownloadTarget(directory *ownedLocalFD, name string, overwrite bool, ops
 		}
 		return nil, errUnsafeLocalEntry
 	}
-	target := &downloadTarget{directory: directory, name: name, overwrite: overwrite, ops: ops, random: random, modeEnforced: targetEnforcesFileModes(directory, ops)}
+	target := &downloadTarget{directory: directory, name: name, overwrite: overwrite, ops: ops, random: random}
 	existing, err := target.openEntry(name)
 	if errors.Is(err, syscall.ENOENT) {
 		return target, nil
@@ -209,15 +210,15 @@ func newDownloadTarget(directory *ownedLocalFD, name string, overwrite bool, ops
 		_ = target.Close()
 		return nil, err
 	}
-	if !overwrite {
-		_ = existing.Close()
-		_ = target.Close()
-		return nil, ErrDestinationExists
-	}
 	if existing.stat.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		_ = existing.Close()
 		_ = target.Close()
 		return nil, errUnsafeLocalEntry
+	}
+	if !overwrite {
+		_ = existing.Close()
+		_ = target.Close()
+		return nil, ErrDestinationExists
 	}
 	target.existing = existing
 	return target, nil
@@ -274,21 +275,61 @@ func (r *DestinationRoot) openTarget(relative string, overwrite bool) (*download
 	return target, filepath.Join(append([]string{r.path}, components...)...), nil
 }
 
-// targetEnforcesFileModes reports whether the filesystem backing the target
-// directory presents trustworthy POSIX permission bits. Some filesystems
-// (fuseblk/ntfs-3g, vfat, exfat) ignore the creation mode and chmod, so
-// verifying mode 0600 after creation would always fail there.
-func targetEnforcesFileModes(directory *ownedLocalFD, ops localLinuxOps) bool {
-	if directory == nil || directory.fd < 0 || ops.statfs == nil {
-		return true
+type filesystemPolicy struct {
+	mountModes  bool
+	noHardLinks bool
+}
+
+func targetFilesystem(fd int, ops localLinuxOps) filesystemPolicy {
+	var fs syscall.Statfs_t
+	if ops.statfs == nil || ops.statfs(fd, &fs) != nil {
+		return filesystemPolicy{}
 	}
-	var statfs syscall.Statfs_t
-	if err := ops.statfs(directory.fd, &statfs); err != nil {
-		// Unknown filesystem: keep the strict default.
-		return true
+	switch fs.Type {
+	case filesystemMagicVFAT, filesystemMagicEXFAT:
+		return filesystemPolicy{mountModes: true, noHardLinks: true}
+	case filesystemMagicNTFS3:
+		return filesystemPolicy{mountModes: true}
+	case filesystemMagicFUSE:
+		return filesystemPolicy{mountModes: ops.isFuseblk != nil && ops.isFuseblk(fd)}
+	default:
+		return filesystemPolicy{}
 	}
-	magic := uint64(statfs.Type)
-	return magic != filesystemMagicFUSEBLK && magic != filesystemMagicVFAT && magic != filesystemMagicEXFAT
+}
+
+// Match the held descriptor's mount ID, independent of renames, bind mounts,
+// and escaped pathnames. If procfs is unavailable, keep the strict default.
+func isFuseblk(fd int) bool {
+	info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.Itoa(fd))
+	if err != nil {
+		return false
+	}
+	mounts, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return false
+	}
+	defer mounts.Close()
+	return matchFuseblk(string(info), mounts)
+}
+
+func matchFuseblk(fdinfo string, mounts io.Reader) bool {
+	for _, line := range strings.Split(fdinfo, "\n") {
+		key, id, ok := strings.Cut(line, ":")
+		if !ok || key != "mnt_id" {
+			continue
+		}
+		prefix := strings.TrimSpace(id) + " "
+		scanner := bufio.NewScanner(mounts)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, prefix) {
+				_, fs, ok := strings.Cut(line, " - ")
+				return ok && strings.HasPrefix(fs, "fuseblk ")
+			}
+		}
+		break
+	}
+	return false
 }
 
 func safeRelativeComponents(relative string) ([]string, error) {
@@ -413,6 +454,8 @@ type downloadTemporary struct {
 	installed   bool
 	closed      bool
 	initialLink uint64
+	initialMode uint32
+	useRename   bool
 }
 
 func (t *downloadTarget) CreateTemp() (*downloadTemporary, error) {
@@ -446,7 +489,8 @@ func (t *downloadTarget) CreateTemp() (*downloadTemporary, error) {
 	if named != "" {
 		links = 1
 	}
-	if !validTemporaryStat(&stat, links, 0, t.modeEnforced) {
+	fs := targetFilesystem(t.directory.fd, t.ops)
+	if !validTemporaryStat(&stat, links, 0, !fs.mountModes) {
 		_ = t.ops.close(fd)
 		if named != "" {
 			_, _ = t.unlinkIfIdentity(named, identityOf(&stat))
@@ -461,24 +505,24 @@ func (t *downloadTarget) CreateTemp() (*downloadTemporary, error) {
 		}
 		return nil, errors.New("could not create download file handle")
 	}
-	return &downloadTemporary{target: t, file: file, identity: identityOf(&stat), namedOrigin: named, initialLink: links}, nil
+	return &downloadTemporary{
+		target: t, file: file, identity: identityOf(&stat), namedOrigin: named,
+		initialLink: links, initialMode: stat.Mode, useRename: named != "" && fs.noHardLinks,
+	}, nil
 }
 
 func unsupportedTmpfile(err error) bool {
 	return errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ENOENT)
 }
 
-// validTemporaryStat checks that the temporary file is still a regular file
-// owned by the effective user with the expected link count and size. On
-// filesystems that present trustworthy modes the file must also keep exactly
-// mode 0600; on filesystems that cannot represent the requested mode
-// (modeEnforced false) the permission-bit assertion is skipped and the
-// ownership, type, link-count and size checks remain in force.
+// Temporary files must be private at creation unless a mount supplies its
+// own permissions. Special mode bits are always unsafe. Later checks also
+// require the exact mode observed at creation, even on these mounts.
 func validTemporaryStat(stat *syscall.Stat_t, links uint64, size int64, modeEnforced bool) bool {
 	if stat.Mode&syscall.S_IFMT != syscall.S_IFREG || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != links || stat.Size != size {
 		return false
 	}
-	return !modeEnforced || stat.Mode&0o7777 == 0o600
+	return stat.Mode&0o7000 == 0 && (!modeEnforced || stat.Mode&0o777 == 0o600)
 }
 
 func (t *downloadTemporary) File() *os.File { return t.file }
@@ -495,7 +539,7 @@ func (t *downloadTemporary) validate(size int64, links uint64, validateOrigin bo
 	if err := t.target.ops.fstat(int(t.file.Fd()), &stat); err != nil {
 		return err
 	}
-	if !sameIdentity(&stat, t.identity) || !validTemporaryStat(&stat, links, size, t.target.modeEnforced) {
+	if !sameIdentity(&stat, t.identity) || stat.Mode != t.initialMode || !validTemporaryStat(&stat, links, size, false) {
 		return errTemporaryChanged
 	}
 	if validateOrigin && t.namedOrigin != "" {
@@ -568,7 +612,18 @@ func (t *downloadTarget) Install(temporary *downloadTemporary, size int64) error
 }
 
 func (t *downloadTarget) installNoReplace(temporary *downloadTemporary) error {
-	if err := t.ops.linkFD(int(temporary.file.Fd()), t.directory.fd, t.name); err != nil {
+	var err error
+	if temporary.useRename {
+		// FAT has no hard links. Never fall back to a plain rename: it could
+		// silently replace a destination created after preflight.
+		err = t.ops.renameNew(t.directory.fd, temporary.namedOrigin, t.directory.fd, t.name)
+		if err == nil {
+			temporary.namedOrigin = ""
+		}
+	} else {
+		err = t.ops.linkFD(int(temporary.file.Fd()), t.directory.fd, t.name)
+	}
+	if err != nil {
 		if errors.Is(err, syscall.EEXIST) {
 			return ErrDestinationExists
 		}
@@ -594,9 +649,18 @@ func (t *downloadTarget) installNoReplace(temporary *downloadTemporary) error {
 }
 
 func (t *downloadTarget) installOverwrite(temporary *downloadTemporary) error {
-	stage, err := t.linkStaging(temporary)
-	if err != nil {
-		return err
+	var stage string
+	if temporary.useRename {
+		// The verified temporary already has a unique name. Filesystems
+		// without atomic exchange support must fail without replacing data.
+		stage = temporary.namedOrigin
+		temporary.namedOrigin = ""
+	} else {
+		var err error
+		stage, err = t.linkStaging(temporary)
+		if err != nil {
+			return err
+		}
 	}
 	temporary.stage = stage
 	temporary.stageID = temporary.identity
@@ -755,6 +819,14 @@ func rawLinkat(oldDirectoryFD int, oldName string, newDirectoryFD int, newName s
 }
 
 func renameat2Exchange(oldDirectoryFD int, oldName string, newDirectoryFD int, newName string) error {
+	return rawRenameat2(oldDirectoryFD, oldName, newDirectoryFD, newName, renameExchange)
+}
+
+func renameat2NoReplace(oldDirectoryFD int, oldName string, newDirectoryFD int, newName string) error {
+	return rawRenameat2(oldDirectoryFD, oldName, newDirectoryFD, newName, renameNoReplace)
+}
+
+func rawRenameat2(oldDirectoryFD int, oldName string, newDirectoryFD int, newName string, flags int) error {
 	oldPointer, err := syscall.BytePtrFromString(oldName)
 	if err != nil {
 		return err
@@ -763,7 +835,7 @@ func renameat2Exchange(oldDirectoryFD int, oldName string, newDirectoryFD int, n
 	if err != nil {
 		return err
 	}
-	_, _, errno := syscall.Syscall6(sysRenameat2AMD64, uintptr(oldDirectoryFD), uintptr(unsafe.Pointer(oldPointer)), uintptr(newDirectoryFD), uintptr(unsafe.Pointer(newPointer)), uintptr(renameExchange), 0)
+	_, _, errno := syscall.Syscall6(sysRenameat2AMD64, uintptr(oldDirectoryFD), uintptr(unsafe.Pointer(oldPointer)), uintptr(newDirectoryFD), uintptr(unsafe.Pointer(newPointer)), uintptr(flags), 0)
 	if errno != 0 {
 		return errno
 	}
