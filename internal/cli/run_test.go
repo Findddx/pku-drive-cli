@@ -898,7 +898,7 @@ func TestRunTreePutJSONAndHuman(t *testing.T) {
 				progress.Finished()
 			}
 			return cli.TreePutResult{
-				Uploads:  []cli.PutResult{{RemotePath: "/d/x.bin", RemoteID: "doc-x", Revision: "r1", Size: 7}},
+				Uploads: []cli.PutResult{{RemotePath: "/d/x.bin", RemoteID: "doc-x", Revision: "r1", Size: 7}},
 				Skipped: []cli.SkippedItem{{Path: "link", Reason: "symlink"}},
 			}, nil
 		}
@@ -927,7 +927,7 @@ func TestRunTreePutJSONAndHuman(t *testing.T) {
 		deps := treeDependencies(new(calls))
 		deps.PutTree = func(context.Context, string, string, bool, int, upload.Progress) (cli.TreePutResult, error) {
 			return cli.TreePutResult{
-				Uploads:  []cli.PutResult{{RemotePath: "/远端/上传/x.bin"}},
+				Uploads: []cli.PutResult{{RemotePath: "/远端/上传/x.bin"}},
 				Skipped: []cli.SkippedItem{{Path: "symlinked", Reason: "symlink"}},
 			}, nil
 		}
@@ -954,31 +954,25 @@ func TestRunTreePutJSONAndHuman(t *testing.T) {
 }
 
 func TestRunTreeJobsFlagForms(t *testing.T) {
-	t.Run("jobs after positionals with space swallows the remote path", func(t *testing.T) {
-		deps := treeDependencies(new(calls))
-		called := false
-		deps.GetTree = func(context.Context, string, string, bool, int, upload.Progress) (cli.TreeGetResult, error) {
-			called = true
-			return cli.TreeGetResult{}, nil
-		}
-		code, stdout, stderr := run(t, []string{"get", "--recursive", "/a/b", "./dst", "--jobs", "4"}, deps)
-		if code != 2 || called {
-			t.Fatalf("code=%d called=%v stdout=%q stderr=%q", code, called, stdout, stderr)
-		}
-	})
-
-	t.Run("jobs space form adjacent to flag parses to dependency", func(t *testing.T) {
-		c := new(calls)
-		deps := treeDependencies(c)
-		deps.GetTree = func(_ context.Context, _, _ string, _ bool, jobs int, _ upload.Progress) (cli.TreeGetResult, error) {
-			c.treeJobs = jobs
-			return cli.TreeGetResult{}, nil
-		}
-		code, stdout, stderr := run(t, []string{"get", "--recursive", "--jobs", "4", "/a/b", "./dst"}, deps)
-		if code != 0 || c.treeJobs != 4 {
-			t.Fatalf("code=%d jobs=%d stdout=%q stderr=%q", code, c.treeJobs, stdout, stderr)
-		}
-	})
+	for _, args := range [][]string{
+		{"get", "--recursive", "/a/b", "./dst", "--jobs", "4"},
+		{"get", "--recursive", "--jobs", "4", "/a/b", "./dst"},
+		{"get", "/a/b", "--jobs", "4", "--recursive", "./dst", "--json"},
+		{"get", "--jobs=4", "--recursive", "--", "/a/b", "./dst"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			c := new(calls)
+			deps := treeDependencies(c)
+			deps.GetTree = func(_ context.Context, remote, local string, _ bool, jobs int, _ upload.Progress) (cli.TreeGetResult, error) {
+				c.treeJobs, c.getRemote, c.getLocal = jobs, remote, local
+				return cli.TreeGetResult{}, nil
+			}
+			code, _, stderr := run(t, args, deps)
+			if code != 0 || c.treeJobs != 4 || c.getRemote != "/a/b" || c.getLocal != "./dst" {
+				t.Fatalf("code=%d calls=%+v stderr=%q", code, c, stderr)
+			}
+		})
+	}
 
 	t.Run("jobs equals form forwards to dependency", func(t *testing.T) {
 		c := new(calls)
@@ -993,7 +987,7 @@ func TestRunTreeJobsFlagForms(t *testing.T) {
 		}
 	})
 
-	for _, value := range []string{"0", "65", "x"} {
+	for _, value := range []string{"", "0", "-1", "65", "x", "0x10", "9999999999999999999999"} {
 		value := value
 		t.Run("--jobs="+value+" is usage error", func(t *testing.T) {
 			deps := treeDependencies(new(calls))
@@ -1002,20 +996,28 @@ func TestRunTreeJobsFlagForms(t *testing.T) {
 				called = true
 				return cli.TreeGetResult{}, nil
 			}
-			code, stdout, stderr := run(t, []string{"get", "--recursive", "/a", "./dst", "--jobs="+value}, deps)
+			code, stdout, stderr := run(t, []string{"get", "--recursive", "/a", "./dst", "--jobs=" + value}, deps)
 			if code != 2 || called {
 				t.Fatalf("value=%s code=%d called=%v stdout=%q stderr=%q", value, code, called, stdout, stderr)
 			}
 		})
 	}
 
-	t.Run("bare --jobs is a flag parse error", func(t *testing.T) {
-		deps := treeDependencies(new(calls))
-		code, _, _ := run(t, []string{"get", "--recursive", "--jobs", "--json"}, deps)
-		if code != 2 {
-			t.Fatal("bare --jobs must be a parse error")
-		}
-	})
+	for _, args := range [][]string{
+		{"get", "--recursive", "--jobs", "--json", "/a", "dst"},
+		{"put", "--recursive", "4", "/d", "--jobs", "--json"},
+		{"get", "--jobs=1", "/a", "dst", "--json"},
+		{"put", "src", "/a", "--jobs", "2", "--recursive=false", "--json"},
+		{"get", "--share", "private-link", "dst", "--jobs=4", "--json"},
+		{"get", "--recursive", "/a", "dst", "--jobs=4", "--jobs", "2", "--json"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			code, stdout, stderr := run(t, args, cli.Dependencies{})
+			if code != 2 || stderr != "" || decodeOne(t, stdout)["category"] != "usage" {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+		})
+	}
 }
 
 func TestRunTreeUsageRejections(t *testing.T) {
@@ -1110,6 +1112,17 @@ func TestRunTreeNilDependenciesAreLocal(t *testing.T) {
 }
 
 func TestRunTreePartialFailureCarriesCompletedAndSkipped(t *testing.T) {
+	t.Run("cancellation during planning", func(t *testing.T) {
+		deps := treeDependencies(new(calls))
+		deps.PutTree = func(context.Context, string, string, bool, int, upload.Progress) (cli.TreePutResult, error) {
+			return cli.TreePutResult{}, context.Canceled
+		}
+		code, stdout, stderr := run(t, []string{"put", "--recursive", "./src", "/dst", "--json"}, deps)
+		got := decodeOne(t, stdout)
+		if code != 130 || stderr != "" || got["category"] != "interrupted" || got["uploads"] == nil || got["skipped"] == nil {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
 	t.Run("get JSON failure body keeps completed list", func(t *testing.T) {
 		deps := treeDependencies(new(calls))
 		deps.GetTree = func(context.Context, string, string, bool, int, upload.Progress) (cli.TreeGetResult, error) {

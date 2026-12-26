@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +10,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,56 +38,26 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return renderError(output.NewRenderer(stdout, stderr, false), usageError("unknown command"))
 	}
 
-	allowed := map[string]bool{"json": true}
-	if command == "login" {
-		allowed["paste-callback"] = true
-	}
-	if command == "mkdir" {
-		allowed["parents"] = true
-	}
-	if command == "put" {
-		allowed["overwrite"], allowed["quiet"], allowed["recursive"], allowed["jobs"] = true, true, true, true
-	}
-	if command == "get" {
-		allowed["overwrite"], allowed["quiet"], allowed["share"], allowed["recursive"], allowed["jobs"] = true, true, true, true, true
-	}
-	if command == "ls" {
-		allowed["share"] = true
-	}
-	if command == "rm" {
-		allowed["recursive"] = true
-	}
-	if command == "logout" {
-		allowed["local-only"] = true
-	}
-	reordered, err := reorderBoolFlags(args[1:], allowed)
-	if err != nil {
-		return renderError(output.NewRenderer(stdout, stderr, requestedJSON(args[1:])), err)
-	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
-	var flagOutput bytes.Buffer
-	flags.SetOutput(&flagOutput)
+	// The standard diagnostics echo invalid values, which may be private paths or links.
+	flags.SetOutput(io.Discard)
 	jsonMode := flags.Bool("json", false, "emit JSON")
 	var parents, overwrite, quiet, recursive, localOnly, pasteCallback, shareMode *bool
-	var jobs *int
+	var jobsValue string
 	if command == "login" {
 		pasteCallback = flags.Bool("paste-callback", false, "paste the browser callback URL")
 	}
 	if command == "mkdir" {
 		parents = flags.Bool("parents", false, "create missing parents")
 	}
-	if command == "put" {
+	if command == "put" || command == "get" {
 		overwrite = flags.Bool("overwrite", false, "overwrite existing file")
 		quiet = flags.Bool("quiet", false, "suppress progress")
 		recursive = flags.Bool("recursive", false, "transfer a directory tree")
-		jobs = flags.Int("jobs", 1, "parallel file transfers")
+		flags.StringVar(&jobsValue, "jobs", "", "parallel file transfers")
 	}
 	if command == "get" {
-		overwrite = flags.Bool("overwrite", false, "overwrite existing file")
-		quiet = flags.Bool("quiet", false, "suppress progress")
 		shareMode = flags.Bool("share", false, "download from a shared link")
-		recursive = flags.Bool("recursive", false, "transfer a directory tree")
-		jobs = flags.Int("jobs", 1, "parallel file transfers")
 	}
 	if command == "ls" {
 		shareMode = flags.Bool("share", false, "list a shared link")
@@ -98,10 +68,11 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if command == "logout" {
 		localOnly = flags.Bool("local-only", false, "delete only local credentials")
 	}
+	reordered, err := reorderFlags(args[1:], flags)
+	if err != nil {
+		return renderError(output.NewRenderer(stdout, stderr, requestedJSON(args[1:])), err)
+	}
 	if err := flags.Parse(reordered); err != nil {
-		if _, writeErr := io.WriteString(stderr, output.RedactMessage(flagOutput.String())); writeErr != nil {
-			return apperr.ExitCode(localError("write output"))
-		}
 		return renderError(output.NewRenderer(stdout, stderr, requestedJSON(args[1:])), usageError("invalid flags"))
 	}
 	renderer := output.NewRenderer(stdout, stderr, *jsonMode)
@@ -110,13 +81,18 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if err := validateArity(command, positionals, isShare); err != nil {
 		return renderError(renderer, err)
 	}
-	if (command == "get" || command == "put") && recursive != nil && *recursive {
-		if isShare {
-			return renderError(renderer, usageError("recursive share download is not supported"))
-		}
+	if isShare && recursive != nil && *recursive {
+		return renderError(renderer, usageError("recursive share download is not supported"))
 	}
-	if jobs != nil && (*jobs < 1 || *jobs > 64) {
-		return renderError(renderer, usageError("--jobs must be between 1 and 64"))
+	jobs := 1
+	if jobsValue != "" {
+		if !*recursive {
+			return renderError(renderer, usageError("--jobs requires --recursive"))
+		}
+		jobs, err = strconv.Atoi(jobsValue)
+		if err != nil || jobs < 1 || jobs > 64 {
+			return renderError(renderer, usageError("--jobs must be between 1 and 64"))
+		}
 	}
 
 	if command == "version" {
@@ -202,8 +178,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return renderSuccess(renderer, command, structFields(result), "Directory ready: "+output.TerminalText(result.RemotePath))
 		}
 	case "put":
-		if recursive != nil && *recursive {
-			return runTreePut(commandCtx, renderer, deps, positionals, *overwrite, *jobs, *quiet)
+		if *recursive {
+			return runTreePut(commandCtx, renderer, deps, positionals, *overwrite, jobs, *quiet)
 		}
 		var result PutResult
 		progress := output.NewProgress(stderr, *quiet, interactiveWriter(stderr), time.Now)
@@ -221,8 +197,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		if isShare {
 			return runShareGet(commandCtx, renderer, stdin, stderr, deps, positionals, *overwrite, *quiet, *jsonMode)
 		}
-		if recursive != nil && *recursive {
-			return runTreeGet(commandCtx, renderer, deps, positionals, *overwrite, *jobs, *quiet)
+		if *recursive {
+			return runTreeGet(commandCtx, renderer, deps, positionals, *overwrite, jobs, *quiet)
 		}
 		var result GetResult
 		progress := output.NewDownloadProgress(stderr, *quiet, interactiveWriter(stderr), time.Now)
@@ -268,39 +244,41 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	return renderError(renderer, err)
 }
 
-func reorderBoolFlags(args []string, allowed map[string]bool) ([]string, error) {
+// Keep option values attached to their flags when moving options before paths.
+func reorderFlags(args []string, allowed *flag.FlagSet) ([]string, error) {
 	flags, positional := make([]string, 0), make([]string, 0)
 	seen := make(map[string]bool)
-	afterDoubleDash := false
-	for index, arg := range args {
-		if afterDoubleDash {
-			positional = append(positional, arg)
-			continue
-		}
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
 		if arg == "--" {
-			afterDoubleDash = true
+			flags = append(flags, "--")
 			positional = append(positional, args[index+1:]...)
 			break
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
-			if !strings.HasPrefix(arg, "--") {
-				return nil, usageError("unknown flag: " + arg)
-			}
-			name := strings.TrimPrefix(strings.SplitN(arg, "=", 2)[0], "--")
-			if !allowed[name] {
-				return nil, usageError("unknown flag: --" + name)
+			option, long := strings.CutPrefix(arg, "--")
+			name, value, attached := strings.Cut(option, "=")
+			if !long || allowed.Lookup(name) == nil {
+				return nil, usageError("unknown flag")
 			}
 			if seen[name] {
 				return nil, usageError("duplicate flag: --" + name)
 			}
 			seen[name] = true
+			if name == "jobs" {
+				if !attached && index+1 < len(args) && !strings.HasPrefix(args[index+1], "--") {
+					index++
+					value = args[index]
+					arg += "=" + value
+				}
+				if value == "" {
+					return nil, usageError("--jobs requires a value")
+				}
+			}
 			flags = append(flags, arg)
 			continue
 		}
 		positional = append(positional, arg)
-	}
-	if afterDoubleDash {
-		return append(append(flags, "--"), positional...), nil
 	}
 	return append(flags, positional...), nil
 }
@@ -489,7 +467,7 @@ func treeLines[T any](verb, empty string, completed []T, skipped []SkippedItem) 
 		}
 	}
 	for _, item := range skipped {
-		lines = append(lines, "Skipped: "+output.TerminalText(item.Path)+" ("+string(item.Reason)+")")
+		lines = append(lines, "Skipped: "+output.TerminalText(item.Path)+" ("+output.TerminalText(item.Reason)+")")
 	}
 	if len(lines) == 0 {
 		return empty
@@ -522,6 +500,10 @@ func treePutFields(result TreePutResult) map[string]any {
 }
 
 func renderErrorFields(renderer *output.Renderer, err error, fields map[string]any) int {
+	var appErr *apperr.Error
+	if !errors.As(err, &appErr) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		err = apperr.Wrap(apperr.Interrupted, "transfer", "interrupted", err)
+	}
 	category, message := errorDetails(err)
 	if renderErr := renderer.FailureFields(string(category), message, fields); renderErr != nil {
 		return apperr.ExitCode(localError("write output"))

@@ -56,13 +56,7 @@ func (r *Renderer) Success(operation string, fields map[string]any, human string
 }
 
 func (r *Renderer) Failure(category, message string) error {
-	message = RedactMessage(message)
-	if r.JSON {
-		message = redactAllURLs(message)
-		return json.NewEncoder(r.Stdout).Encode(map[string]any{"ok": false, "category": category, "message": message})
-	}
-	_, err := fmt.Fprintln(r.Stderr, message)
-	return err
+	return r.FailureFields(category, message, nil)
 }
 
 // FailureFields outputs a failure result with structured fields. In JSON mode
@@ -70,10 +64,11 @@ func (r *Renderer) Failure(category, message string) error {
 // the same redaction pipeline as Success; in human mode it is identical to
 // Failure (one message line on stderr).
 func (r *Renderer) FailureFields(category, message string, fields map[string]any) error {
-	if !r.JSON {
-		return r.Failure(category, message)
-	}
 	message = RedactMessage(message)
+	if !r.JSON {
+		_, err := fmt.Fprintln(r.Stderr, TerminalText(message))
+		return err
+	}
 	message = redactAllURLs(message)
 	payload := map[string]any{"ok": false, "category": category, "message": message}
 	for key, value := range fields {

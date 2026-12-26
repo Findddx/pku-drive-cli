@@ -92,8 +92,8 @@ type TreeGetResult struct {
 
 // TreePutResult is the recursive upload report.
 type TreePutResult struct {
-	Uploads  []PutResult   `json:"uploads"`
-	Skipped  []SkippedItem `json:"skipped"`
+	Uploads []PutResult   `json:"uploads"`
+	Skipped []SkippedItem `json:"skipped"`
 }
 
 // Dependencies contains the external command operations.
