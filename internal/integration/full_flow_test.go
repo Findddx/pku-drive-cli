@@ -2741,7 +2741,7 @@ func TestCLITreePutJobs(t *testing.T) {
 		}
 		f.expectFile(t, filepath.Join(src, name), name, payload, false)
 	}
-	result := runJSON(t, r, []string{"put", "--recursive", src, "/个人文档/并行上传", "--jobs=4", "--json"}, 0)
+	result := runJSON(t, r, []string{"put", "--recursive", src, "/个人文档/并行上传", "--jobs", "4", "--json"}, 0)
 	uploads := result["uploads"].([]any)
 	if len(uploads) != 5 {
 		t.Fatalf("uploads=%d", len(uploads))

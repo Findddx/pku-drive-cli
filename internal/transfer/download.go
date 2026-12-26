@@ -121,15 +121,6 @@ func DownloadTree(ctx context.Context, tree RemoteTree, downloader BatchDownload
 	return report, nil
 }
 
-// makeTasks adapts an index closure into a task slice for runPool.
-func makeTasks(count int, makeTask func(index int) func(context.Context) error) []func(context.Context) error {
-	result := make([]func(context.Context) error, count)
-	for index := 0; index < count; index++ {
-		result[index] = makeTask(index)
-	}
-	return result
-}
-
 func sortReport(report *DownloadReport) {
 	sort.SliceStable(report.Completed, func(i, j int) bool { return report.Completed[i].Relative < report.Completed[j].Relative })
 	sortSkipped(report.Skipped)

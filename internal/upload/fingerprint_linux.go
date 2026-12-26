@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	oPath                 = 0x200000
 	sliceSize             = 200 * 1024
 	fingerprintBufferSize = 4 * 1024 * 1024
 )
@@ -44,7 +45,7 @@ func OpenFingerprint(path string) (*os.File, Fingerprint, error) {
 // openTreePath refuses symlinks in every path component. The caller supplies
 // an absolute, cleaned path and the access flags for the final component.
 func openTreePath(path string, flags int) (int, error) {
-	const dirFlags = 0x200000 | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC // O_PATH
+	const dirFlags = oPath | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return -1, syscall.EINVAL
 	}
@@ -91,7 +92,7 @@ func ReadTreeDirectory(path string, expected os.FileInfo) ([]os.FileInfo, error)
 	}
 	items := make([]os.FileInfo, 0, len(names))
 	for _, name := range names {
-		childFD, err := syscall.Openat(fd, name, 0x200000|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		childFD, err := syscall.Openat(fd, name, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		if err != nil {
 			return nil, err
 		}

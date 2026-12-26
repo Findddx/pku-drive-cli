@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Findddx/pku-drive-cli/internal/apperr"
 	"github.com/Findddx/pku-drive-cli/internal/remote"
@@ -31,13 +32,18 @@ type BatchUploader interface {
 // and indexes their children. Phase two uses a file worker pool. The report's
 // Completed and Skipped slices are sorted by relative path and never nil.
 func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
-	localDir, remotePath string, opts Options, progress upload.Progress) (UploadReport, error) {
+	localDir, remotePath string, opts Options, progress upload.Progress) (report UploadReport, err error) {
+	report = UploadReport{Completed: make([]CompletedUpload, 0), Skipped: make([]Skipped, 0)}
+	defer sortUploadReport(&report)
 	normalized, err := remote.Normalize(remotePath)
 	if err != nil {
-		return UploadReport{}, err
+		return report, err
 	}
 	if normalized == "/" {
-		return UploadReport{}, apperr.Wrap(apperr.Usage, "upload tree", "remote root is virtual", errors.New("refusing to upload into the virtual root"))
+		return report, apperr.Wrap(apperr.Usage, "upload tree", "remote root is virtual", errors.New("refusing to upload into the virtual root"))
+	}
+	if !utf8.ValidString(normalized) {
+		return report, apperr.Wrap(apperr.Usage, "upload tree", "invalid remote path", errors.New("invalid UTF-8"))
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -45,9 +51,9 @@ func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
 
 	files, skipped, err := walkLocalFiles(ctx, localDir)
 	if err != nil {
-		return UploadReport{}, err
+		return report, err
 	}
-	report := UploadReport{Completed: make([]CompletedUpload, 0), Skipped: skipped}
+	report.Skipped = skipped
 	if len(files) == 0 {
 		if progress != nil {
 			progress.Started(0)
@@ -89,20 +95,23 @@ func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
 
 	// Phase two: skip existing files before dispatch, so the progress total
 	// counts only the files which will actually be uploaded.
-	type task struct {
-		file   localFile
-		target remote.UploadTarget
-	}
-	tasks := make([]task, 0, len(files))
+	var mu sync.Mutex
+	fileProgress := &treeProgress{parent: progress}
+	tasks := make([]func(context.Context) error, 0, len(files))
 	var total int64
 	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return report, apperr.Wrap(apperr.Interrupted, "upload tree", "interrupted", err)
+		}
 		path := normalized + "/" + file.Relative
 		plan := plans[parentDirectory(path)]
+		if plan.ID == "" {
+			return report, apperr.Wrap(apperr.Remote, "upload tree", "missing directory ID", errors.New("invalid upload plan"))
+		}
 		name := baseName(file.Relative)
 		target := remote.UploadTarget{RemotePath: path, ParentID: plan.ID, Name: name}
 		if existing, found := plan.Children[name]; found {
 			if existing.Type != "file" || existing.ID == "" || opts.Overwrite && existing.Rev == "" {
-				sortUploadReport(&report)
 				return report, apperr.Wrap(apperr.Remote, "upload tree", "remote conflict: "+path, errors.New("invalid overwrite target"))
 			}
 			if !opts.Overwrite {
@@ -113,21 +122,11 @@ func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
 		}
 		size := file.Info.Size()
 		if size < 0 || size > math.MaxInt64-total {
-			sortUploadReport(&report)
 			return report, localWalkError("invalid total upload size")
 		}
 		total += size
-		tasks = append(tasks, task{file: file, target: target})
-	}
-	if progress != nil {
-		progress.Started(total)
-	}
-	fileProgress := &treeProgress{parent: progress}
-	var mu sync.Mutex
-	poolErr := runPool(ctx, opts.Jobs, makeTasks(len(tasks), func(index int) func(context.Context) error {
-		return func(taskCtx context.Context) error {
-			file := tasks[index].file
-			result, err := uploader.PutTreeFile(taskCtx, file.Absolute, file.Info, tasks[index].target, opts.Overwrite, fileProgress)
+		tasks = append(tasks, func(taskCtx context.Context) error {
+			result, err := uploader.PutTreeFile(taskCtx, file.Absolute, file.Info, target, opts.Overwrite, fileProgress)
 			if err != nil {
 				return err
 			}
@@ -135,13 +134,16 @@ func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
 			report.Completed = append(report.Completed, CompletedUpload{Relative: file.Relative, Result: result})
 			mu.Unlock()
 			return nil
-		}
-	}))
+		})
+	}
+	if progress != nil {
+		progress.Started(total)
+	}
+	poolErr := runPool(ctx, opts.Jobs, tasks)
 	if poolErr != nil {
 		if errors.Is(poolErr, context.Canceled) || errors.Is(poolErr, context.DeadlineExceeded) {
 			poolErr = apperr.Wrap(apperr.Interrupted, "upload tree", "interrupted", poolErr)
 		}
-		sortUploadReport(&report)
 		if len(report.Completed) > 0 {
 			poolErr = partialTreeError(poolErr, len(report.Completed), "upload", "remote")
 		}
@@ -150,7 +152,6 @@ func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
 	if progress != nil {
 		progress.Finished()
 	}
-	sortUploadReport(&report)
 	return report, nil
 }
 

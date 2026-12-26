@@ -260,13 +260,13 @@ func TestRendererFailureFieldsJSONShapeAndRedaction(t *testing.T) {
 func TestRendererFailureFieldsHumanMatchesFailure(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	renderer := output.NewRenderer(&stdout, &stderr, false)
-	if err := renderer.FailureFields("local", "local operation failed: token=fake-secret", map[string]any{"downloads": []any{}}); err != nil {
+	if err := renderer.FailureFields("local", "local operation failed: token=fake-secret\n\x1b[31m", map[string]any{"downloads": []any{}}); err != nil {
 		t.Fatal(err)
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("stdout=%q", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "local operation failed") || strings.Contains(stderr.String(), "fake-secret") {
+	if !strings.Contains(stderr.String(), "local operation failed") || strings.Contains(stderr.String(), "fake-secret") || !strings.HasSuffix(stderr.String(), "\\x0A\\x1B[31m\n") {
 		t.Fatalf("stderr=%q", stderr.String())
 	}
 }

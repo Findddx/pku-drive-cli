@@ -63,19 +63,18 @@ func TestRunPoolFirstErrorCancelsRemaining(t *testing.T) {
 		return errors.New("first failure")
 	}
 	for i := 1; i < len(tasks); i++ {
-		tasks[i] = func(context.Context) error {
+		tasks[i] = func(ctx context.Context) error {
 			executed.Add(1)
-			return nil
+			<-ctx.Done()
+			return ctx.Err()
 		}
 	}
-	// With 100 quick tasks some may complete before cancel propagates, but
-	// the returned error must be the first failure and far fewer than 100
-	// must execute.
+	// The other worker stays busy until cancellation, independent of scheduling.
 	err := runPool(context.Background(), 2, tasks)
 	if err == nil || err.Error() != "first failure" {
 		t.Fatalf("err=%v", err)
 	}
-	if got := executed.Load(); got >= 100 {
+	if got := executed.Load(); got > 2 {
 		t.Fatalf("cancellation did not stop the queue; executed=%d", got)
 	}
 }
