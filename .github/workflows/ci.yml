@@ -29,7 +29,9 @@ jobs:
       - name: Test and vet
         run: make test
       - name: Test static build configuration
-        run: CGO_ENABLED=0 go test ./...
+        run: |
+          CGO_ENABLED=0 go test ./...
+          CGO_ENABLED=0 go test -count=10 -run '^TestCLIFailureRecovery$/^expired_signed_request_refreshes$' ./internal/integration
       - name: Check patch whitespace
         run: git diff --check
 
@@ -55,21 +57,24 @@ jobs:
           sudo apt-get install -y dosfstools exfatprogs ntfs-3g
           work=$(mktemp -d)
           go test -c -o "$work/download.test" ./internal/download
+          go test -c -o "$work/integration.test" ./internal/integration
           mkdir "$work/volume"
           trap 'if mountpoint -q "$work/volume"; then sudo umount "$work/volume"; fi' EXIT
           for fs in vfat exfat ntfs-3g; do
             img="$work/$fs.img"
             truncate -s 128M "$img"
+            options="loop,uid=$(id -u),gid=$(id -g),umask=0022"
             case "$fs" in
-              vfat) mkfs.vfat -F 32 "$img" ;;
+              vfat) mkfs.vfat -F 32 "$img"; options="$options,utf8" ;;
               exfat) mkfs.exfat "$img" ;;
               ntfs-3g) mkntfs -F -Q "$img" ;;
             esac
-            sudo mount -t "$fs" -o "loop,uid=$(id -u),gid=$(id -g),umask=0022" "$img" "$work/volume"
+            sudo mount -t "$fs" -o "$options" "$img" "$work/volume"
             mountpoint "$work/volume"
             stat -f -c %T "$work/volume"
             TMPDIR="$work/volume" "$work/download.test" -test.v \
               -test.run '^TestLocalTarget(RemainsBoundAfterParentRenameAndReplacement|NoReplacePreservesRacingDestination)$'
+            PKU_DRIVE_TEST_VOLUME="$work/volume" "$work/integration.test" -test.v -test.run '^TestCLIDownloadToVolume$'
             sudo umount "$work/volume"
           done
       - name: Build and verify release packages

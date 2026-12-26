@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -2241,7 +2242,7 @@ type callbackBrowser struct {
 	once    sync.Once
 }
 
-func (b *callbackBrowser) Open(ctx context.Context, rawURL string) error {
+func (b *callbackBrowser) Open(_ context.Context, rawURL string) error {
 	authorizationURL, err := url.Parse(rawURL)
 	if err != nil {
 		return err
@@ -2250,18 +2251,21 @@ func (b *callbackBrowser) Open(ctx context.Context, rawURL string) error {
 	state := authorizationURL.Query().Get("state")
 	b.once.Do(func() { close(b.started) })
 	go func() {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, callbackURL+"?code=fixture-code&state="+url.QueryEscape(state), nil)
+		// Like an external browser, finish reading the page even if the CLI
+		// has already exchanged the code and canceled its authorization context.
+		client := &http.Client{Timeout: 4 * time.Second}
+		response, err := client.Get(callbackURL + "?code=fixture-code&state=" + url.QueryEscape(state))
 		if err != nil {
-			b.done <- err
+			b.done <- errors.New("fixture callback request failed")
 			return
 		}
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			b.done <- err
+		_, readErr := io.Copy(io.Discard, response.Body)
+		closeErr := response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			b.done <- fmt.Errorf("fixture callback returned HTTP %d", response.StatusCode)
 			return
 		}
-		_, _ = io.Copy(io.Discard, response.Body)
-		b.done <- response.Body.Close()
+		b.done <- errors.Join(readErr, closeErr)
 	}()
 	return nil
 }
@@ -2475,8 +2479,6 @@ func newRuntime(t *testing.T, f *fixture) testRuntime {
 	return testRuntime{deps: deps, paths: paths, objectURL: f.objects.URL}
 }
 
-// --- Recursive directory transfer scenarios (plan §5.3) ---
-
 // treeDownloadFixture builds '/个人文档/树' with two levels and three files
 // (including a Chinese name) and returns the fixture runtime.
 func treeDownloadFixture(t *testing.T) (*fixture, testRuntime, *fixtureNode) {
@@ -2547,7 +2549,6 @@ func TestCLITreeGetLibraryRoot(t *testing.T) {
 
 func TestCLITreeGetSkipAndOverwrite(t *testing.T) {
 	f, r, tree := treeDownloadFixture(t)
-	_ = f
 	dst := t.TempDir()
 	runJSON(t, r, []string{"get", "--recursive", tree.Path, dst, "--json"}, 0)
 
@@ -2579,6 +2580,41 @@ func TestCLITreeGetSkipAndOverwrite(t *testing.T) {
 	}
 	if got := f.callCount("object:/download") - before; got != 3 {
 		t.Fatalf("object downloads after overwrite=%d want 3", got)
+	}
+}
+
+// Run with a separate download volume so the credential store retains its
+// ordinary POSIX permissions even when the destination has mount-wide modes.
+func TestCLIDownloadToVolume(t *testing.T) {
+	f, r, tree := treeDownloadFixture(t)
+	dst, err := os.MkdirTemp(os.Getenv("PKU_DRIVE_TEST_VOLUME"), "pku-download-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dst); err != nil {
+			t.Error(err)
+		}
+	})
+	runJSON(t, r, []string{"get", tree.Path + "/top.txt", dst, "--json"}, 0)
+	args := []string{"get", "--recursive", tree.Path, dst, "--jobs", "4", "--json"}
+	for _, count := range []int{2, 0} {
+		before := f.callCount("object:/download")
+		result := runJSON(t, r, args, 0)
+		if len(result["downloads"].([]any)) != count || len(result["skipped"].([]any)) != 3-count {
+			t.Fatalf("expected %d downloads, got %v", count, result)
+		}
+		if n := f.callCount("object:/download") - before; n != count {
+			t.Fatalf("object requests = %d, want %d", n, count)
+		}
+	}
+	for relative, want := range map[string]string{
+		"top.txt": "top level payload\n", "报告.csv": "树级报告内容\n", "数据/样本.csv": "样本数据 payload\n",
+	} {
+		got, err := os.ReadFile(filepath.Join(dst, relative))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q, err = %v", relative, got, err)
+		}
 	}
 }
 
@@ -2620,13 +2656,18 @@ func TestCLITreeGetPartialFailure(t *testing.T) {
 	}
 }
 
-func TestCLITreeGetVirtualRoot(t *testing.T) {
+func TestCLITreeRejectsVirtualRoot(t *testing.T) {
 	f := newFixture(t)
 	r := newRuntime(t, f)
 	loginCLI(t, r)
-	result := runJSON(t, r, []string{"get", "--recursive", "/", t.TempDir(), "--json"}, 2)
-	if result["ok"] != false || result["category"] != "usage" {
-		t.Fatalf("result=%v", result)
+	for _, args := range [][]string{
+		{"get", "--recursive", "/", t.TempDir(), "--json"},
+		{"put", "--recursive", t.TempDir(), "//./", "--json"},
+	} {
+		result := runJSON(t, r, args, 2)
+		if result["ok"] != false || result["category"] != "usage" {
+			t.Fatalf("result=%v", result)
+		}
 	}
 	// The rejection happens before any document API request.
 	if got := f.callCountPrefix("/api/efast/"); got != 0 {
