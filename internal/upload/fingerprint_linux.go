@@ -11,6 +11,8 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/Findddx/pku-drive-cli/internal/apperr"
@@ -36,7 +38,83 @@ type Fingerprint struct {
 // OpenFingerprint opens path without following its final symlink, fingerprints
 // that exact regular-file descriptor in one pass, and returns it rewound.
 func OpenFingerprint(path string) (*os.File, Fingerprint, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	return openFingerprint(path, nil)
+}
+
+// openTreePath refuses symlinks in every path component. The caller supplies
+// an absolute, cleaned path and the access flags for the final component.
+func openTreePath(path string, flags int) (int, error) {
+	const dirFlags = 0x200000 | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC // O_PATH
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return -1, syscall.EINVAL
+	}
+	if path == "/" {
+		return syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	}
+	fd, err := syscall.Open("/", dirFlags, 0)
+	if err != nil {
+		return -1, err
+	}
+	parts := strings.Split(path[1:], "/")
+	for i, part := range parts {
+		mode := dirFlags
+		if i == len(parts)-1 {
+			mode = flags | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+		}
+		next, err := syscall.Openat(fd, part, mode, 0)
+		_ = syscall.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+// ReadTreeDirectory inspects entries relative to the actual directory
+// descriptor. O_PATH lets us identify symlinks and special files without
+// opening their targets or waiting for a writer on a FIFO.
+func ReadTreeDirectory(path string, expected os.FileInfo) ([]os.FileInfo, error) {
+	fd, err := openTreePath(path, syscall.O_RDONLY|syscall.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
+	dir := os.NewFile(uintptr(fd), path)
+	defer dir.Close()
+	info, err := dir.Stat()
+	if err != nil || !os.SameFile(expected, info) {
+		return nil, fmt.Errorf("upload directory changed during traversal")
+	}
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]os.FileInfo, 0, len(names))
+	for _, name := range names {
+		childFD, err := syscall.Openat(fd, name, 0x200000|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
+		child := os.NewFile(uintptr(childFD), name)
+		info, err := child.Stat()
+		_ = child.Close()
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, info)
+	}
+	return items, nil
+}
+
+func openFingerprint(path string, expected os.FileInfo) (*os.File, Fingerprint, error) {
+	var fd int
+	var err error
+	const flags = syscall.O_RDONLY | syscall.O_NONBLOCK
+	if expected == nil {
+		fd, err = syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	} else {
+		fd, err = openTreePath(path, flags)
+	}
 	if err != nil {
 		return nil, Fingerprint{}, localError("open upload file", err)
 	}
@@ -57,6 +135,12 @@ func OpenFingerprint(path string) (*os.File, Fingerprint, error) {
 	if stat.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		return fail("inspect upload file", fmt.Errorf("not a regular file"))
 	}
+	if expected != nil {
+		info, err := file.Stat()
+		if err != nil || !os.SameFile(expected, info) || expected.Size() != info.Size() || !expected.ModTime().Equal(info.ModTime()) {
+			return fail("inspect upload file", fmt.Errorf("file changed since tree traversal"))
+		}
+	}
 
 	fullMD5 := md5.New()
 	sliceMD5 := md5.New()
@@ -66,7 +150,8 @@ func OpenFingerprint(path string) (*os.File, Fingerprint, error) {
 	// buffer. This materially reduces read syscall latency on the shared campus
 	// storage that holds multi-gigabyte upload sources.
 	reader := struct{ io.Reader }{Reader: file}
-	if _, err := io.CopyBuffer(io.MultiWriter(fullMD5, crc, prefix), reader, make([]byte, fingerprintBufferSize)); err != nil {
+	bufferSize := min(int64(fingerprintBufferSize), max(1, stat.Size))
+	if _, err := io.CopyBuffer(io.MultiWriter(fullMD5, crc, prefix), reader, make([]byte, bufferSize)); err != nil {
 		return fail("fingerprint upload file", err)
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {

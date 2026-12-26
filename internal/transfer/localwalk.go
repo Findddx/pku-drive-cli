@@ -1,19 +1,23 @@
 package transfer
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"unicode/utf8"
 
 	"github.com/Findddx/pku-drive-cli/internal/apperr"
+	"github.com/Findddx/pku-drive-cli/internal/upload"
 )
 
 // localFile is one regular file collected from the local tree.
 type localFile struct {
 	Relative string
 	Absolute string
+	Info     os.FileInfo
 }
 
 // localEntryKind classifies one local directory entry.
@@ -49,71 +53,63 @@ func localWalkError(message string) error {
 	return apperr.Wrap(apperr.Local, "walk local tree", message, errors.New("local tree cannot be transferred"))
 }
 
-// walkLocalFiles depth-first collects every regular file below root; symlinks
-// are recorded in skipped without being followed (filepath.WalkDir never
-// follows them); fifo/socket/device entries return a Local error; empty
-// directories naturally produce no entries. A single-file root returns that
-// one entry with Relative = basename. A missing root is a Local error, and a
-// root that is itself a symlink is also a Local error: the root is the path
-// the user chose directly, unlike incidental symlinks discovered during the
-// walk, so it is refused rather than resolved, following the project-wide
-// O_NOFOLLOW posture.
-func walkLocalFiles(root string) (files []localFile, skipped []Skipped, err error) {
+// walkLocalFiles collects regular files and records each file's identity so
+// it can be checked again when its upload starts. Only incidental symlinks
+// are skipped. The explicitly selected root must be a real directory or file.
+func walkLocalFiles(ctx context.Context, root string) ([]localFile, []Skipped, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, apperr.Wrap(apperr.Interrupted, "walk local tree", "interrupted", err)
+	}
 	info, err := os.Lstat(root)
 	if err != nil {
-		return nil, nil, apperr.Wrap(apperr.Local, "walk local tree", "local path does not exist or cannot be inspected", err)
+		return nil, nil, apperr.Wrap(apperr.Local, "walk local tree", "local path cannot be inspected", err)
 	}
-	kind, classifyErr := classifyLocalEntry(info.Mode())
-	if classifyErr != nil {
-		return nil, nil, classifyErr
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, nil, apperr.Wrap(apperr.Local, "walk local tree", "resolve local path", err)
 	}
-	if kind == localEntrySymlink {
-		return nil, nil, localWalkError("local path is a symbolic link; pass the real path")
-	}
-	if kind == localEntryFile {
-		abs, absErr := filepath.Abs(root)
-		if absErr != nil {
-			return nil, nil, apperr.Wrap(apperr.Local, "walk local tree", "resolve local path", absErr)
+	files := make([]localFile, 0)
+	skipped := make([]Skipped, 0)
+	var walk func(string, string, os.FileInfo) error
+	walk = func(path, relative string, entry os.FileInfo) error {
+		if err := ctx.Err(); err != nil {
+			return apperr.Wrap(apperr.Interrupted, "walk local tree", "interrupted", err)
 		}
-		return []localFile{{Relative: filepath.Base(abs), Absolute: abs}}, nil, nil
-	}
-
-	files = make([]localFile, 0)
-	skipped = make([]Skipped, 0)
-	walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+		kind, err := classifyLocalEntry(entry.Mode())
+		if err != nil {
+			return err
 		}
-		if path == root {
-			return nil
-		}
-		entryKind, classifyErr := classifyLocalEntry(entry.Type())
-		if classifyErr != nil {
-			return classifyErr
-		}
-		relative, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return apperr.Wrap(apperr.Local, "walk local tree", "compute relative path", relErr)
-		}
-		switch entryKind {
+		switch kind {
 		case localEntrySymlink:
-			skipped = append(skipped, Skipped{Path: filepath.ToSlash(relative), Reason: SkipSymlink})
-			return nil
-		case localEntryDirectory:
-			return nil
-		case localEntryFile:
-			abs, absErr := filepath.Abs(path)
-			if absErr != nil {
-				return apperr.Wrap(apperr.Local, "walk local tree", "resolve local path", absErr)
+			if relative == "" {
+				return localWalkError("local path is a symbolic link")
 			}
-			files = append(files, localFile{Relative: filepath.ToSlash(relative), Absolute: abs})
-			return nil
-		default:
-			return localWalkError("unsupported local entry (socket, pipe, or device)")
+			skipped = append(skipped, Skipped{Path: relative, Reason: SkipSymlink})
+		case localEntryDirectory:
+			children, err := upload.ReadTreeDirectory(path, entry)
+			if err != nil {
+				return apperr.Wrap(apperr.Local, "walk local tree", "cannot read upload directory", err)
+			}
+			for _, child := range children {
+				if err := walk(filepath.Join(path, child.Name()), filepath.Join(relative, child.Name()), child); err != nil {
+					return err
+				}
+			}
+		case localEntryFile:
+			if relative == "" {
+				relative = filepath.Base(path)
+			}
+			// JSON would silently replace malformed byte sequences, potentially
+			// collapsing distinct Linux names onto the same remote target.
+			if !utf8.ValidString(relative) {
+				return localWalkError("upload path is not valid UTF-8")
+			}
+			files = append(files, localFile{Relative: relative, Absolute: path, Info: entry})
 		}
-	})
-	if walkErr != nil {
-		return nil, nil, walkErr
+		return nil
+	}
+	if err := walk(abs, "", info); err != nil {
+		return nil, nil, err
 	}
 	sortLocalFiles(files)
 	sortSkipped(skipped)

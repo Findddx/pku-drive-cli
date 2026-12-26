@@ -46,6 +46,7 @@ type identityOperations interface {
 }
 
 type remoteOperations interface {
+	transfer.RemoteDirs
 	List(context.Context, string) ([]anyshare.Item, error)
 	Mkdir(context.Context, string, bool) (anyshare.Item, error)
 	Resolve(context.Context, string) (anyshare.Item, error)
@@ -55,6 +56,7 @@ type remoteOperations interface {
 }
 
 type uploaderOperations interface {
+	transfer.BatchUploader
 	Put(context.Context, string, remote.UploadTarget, bool, upload.Progress) (upload.Result, error)
 }
 
@@ -207,18 +209,12 @@ func dependenciesFromServices(services dependencyServices) cli.Dependencies {
 		GetTree: func(ctx context.Context, remotePath, localDir string, overwrite bool, jobs int, progress upload.Progress) (cli.TreeGetResult, error) {
 			report, err := transfer.DownloadTree(ctx, services.remote, services.downloader,
 				remotePath, localDir, transfer.Options{Overwrite: overwrite, Jobs: jobs}, progress)
-			if err != nil {
-				return cli.TreeGetResult{Downloads: treeDownloads(report), Skipped: treeSkipped(report.Skipped)}, err
-			}
-			return cli.TreeGetResult{Downloads: treeDownloads(report), Skipped: treeSkipped(report.Skipped)}, nil
+			return cli.TreeGetResult{Downloads: treeDownloads(report), Skipped: treeSkipped(report.Skipped)}, err
 		},
 		PutTree: func(ctx context.Context, localDir, remotePath string, overwrite bool, jobs int, progress upload.Progress) (cli.TreePutResult, error) {
 			report, err := transfer.UploadTree(ctx, services.remote, services.uploader,
 				localDir, remotePath, transfer.Options{Overwrite: overwrite, Jobs: jobs}, progress)
-			if err != nil {
-				return cli.TreePutResult{Uploads: treeUploads(report), Skipped: treeSkipped(report.Skipped)}, err
-			}
-			return cli.TreePutResult{Uploads: treeUploads(report), Skipped: treeSkipped(report.Skipped)}, nil
+			return cli.TreePutResult{Uploads: treeUploads(report), Skipped: treeSkipped(report.Skipped)}, err
 		},
 		OpenShare: func(ctx context.Context, rawLink string) (cli.ShareSession, error) {
 			if services.shares == nil {

@@ -35,88 +35,81 @@ type BatchDownloader interface {
 // the WalkFiles entry paths with the "<root>/" prefix removed. The report's
 // Completed and Skipped slices are sorted by relative path and never nil.
 func DownloadTree(ctx context.Context, tree RemoteTree, downloader BatchDownloader,
-	remotePath, localDir string, opts Options, progress download.Progress) (DownloadReport, error) {
+	remotePath, localDir string, opts Options, progress download.Progress) (report DownloadReport, err error) {
+	report = DownloadReport{Completed: make([]CompletedDownload, 0), Skipped: make([]Skipped, 0)}
+	defer sortReport(&report)
 	normalized, err := remote.Normalize(remotePath)
 	if err != nil {
-		return DownloadReport{}, err
+		return report, err
 	}
 	if normalized == "/" {
-		return DownloadReport{}, apperr.Wrap(apperr.Usage, "download tree", "remote root is virtual", errors.New("refusing to walk the entire document store"))
+		return report, apperr.Wrap(apperr.Usage, "download tree", "remote root is virtual", errors.New("refusing to walk the entire document store"))
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	items, err := tree.WalkFiles(ctx, normalized)
-	if err != nil {
-		return DownloadReport{}, err
+	if localDir == "" {
+		return report, apperr.Wrap(apperr.Local, "download tree", "missing destination directory", errors.New("empty destination"))
 	}
-
 	root, err := download.OpenDestinationRoot(localDir)
 	if err != nil {
-		return DownloadReport{}, apperr.Wrap(apperr.Local, "download tree", "open destination directory", err)
+		return report, apperr.Wrap(apperr.Local, "download tree", "open destination directory", err)
 	}
 	defer func() { _ = root.Close() }()
 
+	items, err := tree.WalkFiles(ctx, normalized)
+	if err != nil {
+		return report, err
+	}
+
+	// Preflight before starting workers so skipped files never contribute to
+	// the transfer total. GetAt rechecks the target when opening it.
 	prefix := normalized + "/"
 	var total int64
-	tasks := make([]struct {
-		item     anyshare.Item
-		relative string
-	}, 0, len(items))
-	for _, item := range items {
-		relative := strings.TrimPrefix(item.Path, prefix)
-		if item.Path == normalized || relative == item.Path {
-			relative = path.Base(item.Path)
+	var mu sync.Mutex
+	fileProgress := &treeProgress{parent: progress}
+	tasks := make([]func(context.Context) error, 0, len(items))
+	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return report, apperr.Wrap(apperr.Interrupted, "download tree", "interrupted", err)
 		}
-		tasks = append(tasks, struct {
-			item     anyshare.Item
-			relative string
-		}{item: item, relative: relative})
-		if item.Size > math.MaxInt64-total {
-			return DownloadReport{}, apperr.Wrap(apperr.Remote, "download tree", "total transfer size is invalid", errors.New("size overflow"))
+		item := &items[i]
+		relative := strings.TrimPrefix(item.Path, prefix)
+		if item.Path == normalized && len(items) == 1 {
+			relative = path.Base(item.Path)
+		} else if relative == item.Path {
+			return report, apperr.Wrap(apperr.Remote, "download tree", "invalid remote path", errors.New("file outside requested tree"))
+		}
+		if err := root.Preflight(relative, opts.Overwrite); err != nil {
+			if !opts.Overwrite && errors.Is(err, download.ErrDestinationExists) {
+				report.Skipped = append(report.Skipped, Skipped{Path: relative, Reason: SkipExists})
+				continue
+			}
+			return report, apperr.Wrap(apperr.Local, "download tree", "preflight destination", err)
+		}
+		if item.Size < 0 || item.Size > math.MaxInt64-total {
+			return report, apperr.Wrap(apperr.Remote, "download tree", "total transfer size is invalid", errors.New("invalid size or overflow"))
 		}
 		total += item.Size
-	}
-
-	if progress != nil {
-		progress.Started(total)
-	}
-	fileProgress := download.Progress(nil)
-	if progress != nil {
-		fileProgress = advancedOnlyDownload{parent: progress}
-	}
-
-	var mu sync.Mutex
-	report := DownloadReport{Completed: make([]CompletedDownload, 0), Skipped: make([]Skipped, 0)}
-	taskFuncs := make([]func(context.Context) error, len(tasks))
-	for index := range tasks {
-		taskFuncs[index] = func(taskCtx context.Context) error {
-			task := tasks[index]
-			if err := root.Preflight(task.relative, opts.Overwrite); err != nil {
-				if !opts.Overwrite && errors.Is(err, download.ErrDestinationExists) {
-					mu.Lock()
-					report.Skipped = append(report.Skipped, Skipped{Path: task.relative, Reason: SkipExists})
-					mu.Unlock()
-					return nil
-				}
-				return apperr.Wrap(apperr.Local, "download tree", "preflight destination", err)
-			}
-			result, err := downloader.GetAt(taskCtx, task.item, root, task.relative, opts.Overwrite, fileProgress)
+		tasks = append(tasks, func(taskCtx context.Context) error {
+			result, err := downloader.GetAt(taskCtx, *item, root, relative, opts.Overwrite, fileProgress)
 			if err != nil {
 				return err
 			}
 			mu.Lock()
-			report.Completed = append(report.Completed, CompletedDownload{Relative: task.relative, RemotePath: task.item.Path, Result: result})
+			report.Completed = append(report.Completed, CompletedDownload{Relative: relative, RemotePath: item.Path, Result: result})
 			mu.Unlock()
 			return nil
-		}
+		})
 	}
-	poolErr := runPool(ctx, opts.Jobs, taskFuncs)
+	if progress != nil {
+		progress.Started(total)
+	}
+	poolErr := runPool(ctx, opts.Jobs, tasks)
 	if poolErr != nil {
 		if errors.Is(poolErr, context.Canceled) || errors.Is(poolErr, context.DeadlineExceeded) {
 			poolErr = apperr.Wrap(apperr.Interrupted, "download tree", "interrupted", poolErr)
 		}
-		sortReport(&report)
 		if len(report.Completed) > 0 {
 			poolErr = partialTreeError(poolErr, len(report.Completed), "download", "destination")
 		}
@@ -125,7 +118,6 @@ func DownloadTree(ctx context.Context, tree RemoteTree, downloader BatchDownload
 	if progress != nil {
 		progress.Finished()
 	}
-	sortReport(&report)
 	return report, nil
 }
 

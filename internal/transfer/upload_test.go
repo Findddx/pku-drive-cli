@@ -48,6 +48,31 @@ func (f *fakeRemoteDirs) List(_ context.Context, path string) ([]anyshare.Item, 
 	return append([]anyshare.Item(nil), children...), nil
 }
 
+func (f *fakeRemoteDirs) PrepareUploadDirectories(ctx context.Context, paths []string) (map[string]remote.UploadDirectory, error) {
+	plans := make(map[string]remote.UploadDirectory)
+	for _, path := range paths {
+		if parent, ok := plans[parentDirectory(path)]; ok {
+			if item, found := parent.Children[baseName(path)]; found && item.Type != "directory" {
+				return nil, apperr.Wrap(apperr.Remote, "mkdir", "remote conflict", errors.New("file exists"))
+			}
+		}
+		dir, err := f.Mkdir(ctx, path, true)
+		if err != nil {
+			return nil, err
+		}
+		children, err := f.List(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		index := make(map[string]anyshare.Item)
+		for _, child := range children {
+			index[child.Name] = child
+		}
+		plans[path] = remote.UploadDirectory{ID: dir.ID, Children: index}
+	}
+	return plans, nil
+}
+
 func (f *fakeRemoteDirs) mkdirPaths() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -81,7 +106,7 @@ type fakeBatchUploader struct {
 	err        error
 }
 
-func (f *fakeBatchUploader) Put(_ context.Context, localPath string, target remote.UploadTarget,
+func (f *fakeBatchUploader) PutTreeFile(_ context.Context, localPath string, _ os.FileInfo, target remote.UploadTarget,
 	overwrite bool, progress upload.Progress) (upload.Result, error) {
 	f.mu.Lock()
 	f.puts = append(f.puts, target)
@@ -153,8 +178,8 @@ func TestUploadTreeTwoPhaseDirectoryBeforeFile(t *testing.T) {
 	}
 	// Targets carry the plan's parent IDs.
 	for _, target := range uploader.puts {
-		if target.ParentID != "dir-id-"+filepath.ToSlash(filepath.Dir(target.RemotePath)[1:]) && target.ParentID == "" {
-			t.Fatalf("target without parent: %+v", target)
+		if target.ParentID != "dir-id-"+filepath.ToSlash(filepath.Dir(target.RemotePath)) {
+			t.Fatalf("target parent mismatch: %+v", target)
 		}
 	}
 }
@@ -267,38 +292,15 @@ func TestUploadTreeRemoteFileUnderLocalDirectoryConflicts(t *testing.T) {
 	dirs := &fakeRemoteDirs{tree: map[string][]anyshare.Item{
 		"/备份": {{ID: "file-a", Name: "a", Path: "/备份/a", Type: "file", Rev: "f", Size: 1}},
 	}, mkdirIDs: map[string]string{}}
-	// The Mkdir for /备份/a must surface as a conflict; simulate by having the
-	// fake return the remoteConflict via tree state is not enough—Mkdir here
-	// succeeds. Instead the conflict surfaces during List of /备份: the child
-	// named "a" is a file. Per plan §5.1: "Mkdir 返回 remoteConflict → Remote
-	// 错停止". Model the fake Mkdir to detect the file conflict itself.
-	conflictDirs := &conflictMkdirDirs{fakeRemoteDirs: dirs}
-
 	root := t.TempDir()
 	mkdir(t, filepath.Join(root, "a"))
 	write(t, filepath.Join(root, "a", "inner.bin"), 0o600)
 
-	_, err := UploadTree(context.Background(), conflictDirs, new(fakeBatchUploader), root, "/备份", Options{Jobs: 1}, nil)
+	_, err := UploadTree(context.Background(), dirs, new(fakeBatchUploader), root, "/备份", Options{Jobs: 1}, nil)
 	var appErr *apperr.Error
 	if !errors.As(err, &appErr) || appErr.Category != apperr.Remote {
 		t.Fatalf("err=%v want Remote", err)
 	}
-}
-
-type conflictMkdirDirs struct {
-	*fakeRemoteDirs
-}
-
-func (f *conflictMkdirDirs) Mkdir(ctx context.Context, path string, parents bool) (anyshare.Item, error) {
-	f.mu.Lock()
-	children := f.tree["/备份"]
-	f.mu.Unlock()
-	for _, child := range children {
-		if child.Name == baseName(path) && child.Type == "file" {
-			return anyshare.Item{}, apperr.Wrap(apperr.Remote, "mkdir", "remote conflict: "+path, errors.New("file exists at directory path"))
-		}
-	}
-	return f.fakeRemoteDirs.Mkdir(ctx, path, parents)
 }
 
 func TestUploadTreeFirstFileFailureStopsAndKeepsCompleted(t *testing.T) {
@@ -372,5 +374,29 @@ func TestUploadTreeJobsFourCompletes(t *testing.T) {
 	}
 	if len(report.Completed) != 5 {
 		t.Fatalf("completed=%d", len(report.Completed))
+	}
+}
+
+func TestUploadTreeProgressExcludesExistingFiles(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "exists"), 0o600)
+	data := write(t, filepath.Join(root, "new"), 0o600)
+	dirs := &fakeRemoteDirs{tree: map[string][]anyshare.Item{
+		"/dst": {{ID: "doc", Name: "exists", Type: "file"}},
+	}, mkdirIDs: map[string]string{}}
+	progress := new(recordingProgress)
+	_, err := UploadTree(context.Background(), dirs, new(fakeBatchUploader), root, "/dst", Options{Jobs: 4}, progress)
+	if err != nil || !reflect.DeepEqual(progress.started, []int64{int64(len(data))}) || progress.finished != 1 {
+		t.Fatalf("err=%v started=%v finished=%d", err, progress.started, progress.finished)
+	}
+}
+
+func TestUploadTreeCancelsBeforeRemotePlanning(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dirs := &fakeRemoteDirs{}
+	_, err := UploadTree(ctx, dirs, new(fakeBatchUploader), localTree(t), "/dst", Options{}, nil)
+	if !errors.Is(err, context.Canceled) || apperr.ExitCode(err) != 130 || len(dirs.mkdirs) != 0 {
+		t.Fatalf("err=%v mkdirs=%v", err, dirs.mkdirs)
 	}
 }

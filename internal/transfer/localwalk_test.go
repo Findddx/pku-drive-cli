@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -19,7 +20,7 @@ func TestWalkLocalFilesCollectsRegularTreeWithRelativePaths(t *testing.T) {
 	mkdir(t, filepath.Join(root, "数据", "空")) // empty dir: no entries
 	mkdir(t, filepath.Join(root, "zz"))
 
-	files, skipped, err := walkLocalFiles(root)
+	files, skipped, err := walkLocalFiles(context.Background(), root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +53,7 @@ func TestWalkLocalFilesSkipsSymlinksWithoutFollowing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files, skipped, err := walkLocalFiles(root)
+	files, skipped, err := walkLocalFiles(context.Background(), root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestWalkLocalFilesRootSymlinkIsLocalError(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
 		}
-		_, _, err := walkLocalFiles(link)
+		_, _, err := walkLocalFiles(context.Background(), link)
 		assertLocalError(t, err)
 	})
 	t.Run("root symlink to file", func(t *testing.T) {
@@ -89,13 +90,33 @@ func TestWalkLocalFilesRootSymlinkIsLocalError(t *testing.T) {
 		if err := os.Symlink(file, link); err != nil {
 			t.Fatal(err)
 		}
-		_, _, err := walkLocalFiles(link)
+		_, _, err := walkLocalFiles(context.Background(), link)
 		assertLocalError(t, err)
 	})
 }
 
 func TestWalkLocalFilesMissingRootIsLocalError(t *testing.T) {
-	_, _, err := walkLocalFiles(filepath.Join(t.TempDir(), "does-not-exist"))
+	_, _, err := walkLocalFiles(context.Background(), filepath.Join(t.TempDir(), "does-not-exist"))
+	assertLocalError(t, err)
+}
+
+func TestWalkLocalFilesRejectsRootSymlinkWithTrailingSlashOrDescendants(t *testing.T) {
+	target := t.TempDir()
+	mkdir(t, filepath.Join(target, "sub"))
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{link + "/", link + "/sub"} {
+		_, _, err := walkLocalFiles(context.Background(), root)
+		assertLocalError(t, err)
+	}
+}
+
+func TestWalkLocalFilesRejectsInvalidUTF8BeforeRemoteWrites(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "bad-\xff"), 0o600)
+	_, _, err := walkLocalFiles(context.Background(), root)
 	assertLocalError(t, err)
 }
 
@@ -103,7 +124,7 @@ func TestWalkLocalFilesSingleFileRootReturnsOneEntry(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "single.bin")
 	write(t, path, 0o600)
-	files, skipped, err := walkLocalFiles(path)
+	files, skipped, err := walkLocalFiles(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,6 +28,9 @@ func (s *Service) WalkFiles(ctx context.Context, root string) ([]anyshare.Item, 
 	if normalized == "/" {
 		return nil, apperr.Wrap(apperr.Usage, "walk files", "remote root is virtual", errors.New("cannot walk the virtual root"))
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, apperr.Wrap(apperr.Interrupted, "walk files", "interrupted", err)
+	}
 	r := s.resolver()
 	if err := r.ready(); err != nil {
 		return nil, err
@@ -37,7 +40,7 @@ func (s *Service) WalkFiles(ctx context.Context, root string) ([]anyshare.Item, 
 		return nil, err
 	}
 	files := make([]anyshare.Item, 0)
-	if err := s.walkCollect(ctx, r, item, len(pathParts(normalized)) == 1, &files); err != nil {
+	if err := r.walkCollect(ctx, item, len(pathParts(normalized)) == 1, &files); err != nil {
 		return nil, err
 	}
 	return files, nil
@@ -46,8 +49,11 @@ func (s *Service) WalkFiles(ctx context.Context, root string) ([]anyshare.Item, 
 // walkCollect appends the files at or below item to files in depth-first
 // lexical order. library marks a first-level entry document library, whose
 // type is the library type rather than "directory".
-func (s *Service) walkCollect(ctx context.Context, r *resolver, item anyshare.Item, library bool, files *[]anyshare.Item) error {
-	if item.Type == "file" {
+func (r *resolver) walkCollect(ctx context.Context, item anyshare.Item, library bool, files *[]anyshare.Item) error {
+	if err := ctx.Err(); err != nil {
+		return apperr.Wrap(apperr.Interrupted, "walk files", "interrupted", err)
+	}
+	if !library && item.Type == "file" {
 		if itemID(item) == "" || item.Rev == "" || item.Size < 0 {
 			return remoteError("walk files", "remote file identity is incomplete", nil)
 		}
@@ -57,31 +63,33 @@ func (s *Service) walkCollect(ctx context.Context, r *resolver, item anyshare.It
 	if !isDirectory(item, library) {
 		return remoteError("walk files", "remote object type is not a file or directory", nil)
 	}
-	children, err := r.childrenAt(ctx, itemID(item))
+	// The resolver already knows the ancestors used to reach the requested
+	// subtree. Reject back edges and aliases instead of repeatedly walking a
+	// cached listing, which could expand a cycle indefinitely.
+	id := itemID(item)
+	if _, visited := r.children[id]; id == "" || visited {
+		return remoteError("walk files", "missing or repeated remote directory ID", nil)
+	}
+	children, err := r.childrenAt(ctx, id)
 	if err != nil {
 		return err
 	}
-	if duplicateChildName(children) {
-		return remoteConflict("walk files", item.Path)
+	// Keep the visited key, but let the listing be reclaimed after this
+	// subtree. childrenAt already sorted names, so duplicates are adjacent.
+	r.children[id] = nil
+	for index, child := range children {
+		if validBaseName(child.Name) != nil {
+			return remoteError("walk files", "invalid remote entry name", nil)
+		}
+		if index > 0 && children[index-1].Name == child.Name {
+			return remoteConflict("walk files", item.Path)
+		}
 	}
-	for _, child := range sortedCopy(children) {
+	for _, child := range children {
 		child = visibleItem(child, item.Path+"/"+child.Name)
-		if err := s.walkCollect(ctx, r, child, false, files); err != nil {
+		if err := r.walkCollect(ctx, child, false, files); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-// duplicateChildName reports whether one listing contains two same-named
-// entries, mirroring exactChild's conflict discipline for tree walks.
-func duplicateChildName(children []anyshare.Item) bool {
-	seen := make(map[string]struct{}, len(children))
-	for _, child := range children {
-		if _, exists := seen[child.Name]; exists {
-			return true
-		}
-		seen[child.Name] = struct{}{}
-	}
-	return false
 }

@@ -214,6 +214,9 @@ func (service *remoteDouble) WalkFiles(_ context.Context, root string) ([]anysha
 	service.walkRoot = root
 	return service.walkedFiles, nil
 }
+func (service *remoteDouble) PrepareUploadDirectories(_ context.Context, paths []string) (map[string]remote.UploadDirectory, error) {
+	return map[string]remote.UploadDirectory{paths[0]: {ID: "dir-id"}}, nil
+}
 func (service *remoteDouble) Delete(_ context.Context, path string, recursive bool) (remote.DeleteResult, error) {
 	service.deletePath, service.deleteRecursive = path, recursive
 	return service.deleteResult, nil
@@ -230,6 +233,10 @@ type uploaderDouble struct {
 func (uploader *uploaderDouble) Put(_ context.Context, localPath string, target remote.UploadTarget, overwrite bool, progress upload.Progress) (upload.Result, error) {
 	uploader.localPath, uploader.target, uploader.overwrite, uploader.progress = localPath, target, overwrite, progress
 	return uploader.result, nil
+}
+
+func (uploader *uploaderDouble) PutTreeFile(ctx context.Context, localPath string, _ os.FileInfo, target remote.UploadTarget, overwrite bool, progress upload.Progress) (upload.Result, error) {
+	return uploader.Put(ctx, localPath, target, overwrite, progress)
 }
 
 type progressDouble struct{}

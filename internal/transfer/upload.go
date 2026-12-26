@@ -3,11 +3,12 @@ package transfer
 import (
 	"context"
 	"errors"
+	"math"
+	"os"
 	"sort"
 	"strings"
 	"sync"
 
-	"github.com/Findddx/pku-drive-cli/internal/anyshare"
 	"github.com/Findddx/pku-drive-cli/internal/apperr"
 	"github.com/Findddx/pku-drive-cli/internal/remote"
 	"github.com/Findddx/pku-drive-cli/internal/upload"
@@ -16,20 +17,18 @@ import (
 // RemoteDirs is the remote directory face required for recursive uploads
 // (satisfied by *remote.Service).
 type RemoteDirs interface {
-	Mkdir(ctx context.Context, path string, parents bool) (anyshare.Item, error)
-	List(ctx context.Context, path string) ([]anyshare.Item, error)
+	PrepareUploadDirectories(context.Context, []string) (map[string]remote.UploadDirectory, error)
 }
 
 // BatchUploader is the per-file upload face (satisfied by *upload.Uploader).
 type BatchUploader interface {
-	Put(ctx context.Context, localPath string, target remote.UploadTarget,
+	PutTreeFile(ctx context.Context, localPath string, expected os.FileInfo, target remote.UploadTarget,
 		overwrite bool, progress upload.Progress) (upload.Result, error)
 }
 
 // UploadTree uploads the whole local tree (or single file) at localDir below
 // remotePath. Phase one serially creates directories in ascending depth order
-// via Mkdir(parents=true) and builds each directory's existing-children map
-// from one List; phase two uploads files through a worker pool. The report's
+// and indexes their children. Phase two uses a file worker pool. The report's
 // Completed and Skipped slices are sorted by relative path and never nil.
 func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
 	localDir, remotePath string, opts Options, progress upload.Progress) (UploadReport, error) {
@@ -44,12 +43,17 @@ func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
 		ctx = context.Background()
 	}
 
-	files, skipped, err := walkLocalFiles(localDir)
+	files, skipped, err := walkLocalFiles(ctx, localDir)
 	if err != nil {
 		return UploadReport{}, err
 	}
+	report := UploadReport{Completed: make([]CompletedUpload, 0), Skipped: skipped}
 	if len(files) == 0 {
-		return UploadReport{Completed: make([]CompletedUpload, 0), Skipped: skipped}, nil
+		if progress != nil {
+			progress.Started(0)
+			progress.Finished()
+		}
+		return report, nil
 	}
 
 	// Phase one: directories in ascending depth, then lexical order. Missing
@@ -66,77 +70,64 @@ func UploadTree(ctx context.Context, dirs RemoteDirs, uploader BatchUploader,
 			dir = parentDirectory(dir)
 		}
 	}
-	directories := make([]string, 0, len(directorySet))
+	directories := make([]string, 1, len(directorySet)+1)
+	directories[0] = normalized
 	for dir := range directorySet {
-		directories = append(directories, dir)
+		directories = append(directories, normalized+"/"+dir)
 	}
-	sort.SliceStable(directories, func(i, j int) bool {
+	sort.Slice(directories, func(i, j int) bool {
 		depthI, depthJ := strings.Count(directories[i], "/"), strings.Count(directories[j], "/")
 		if depthI != depthJ {
 			return depthI < depthJ
 		}
 		return directories[i] < directories[j]
 	})
-
-	type directoryPlan struct {
-		remotePath string
-		parentID   string
-		children   map[string]anyshare.Item
-	}
-	plans := make(map[string]directoryPlan, len(directories)+1)
-
-	mkdirItem, err := dirs.Mkdir(ctx, normalized, true)
+	plans, err := dirs.PrepareUploadDirectories(ctx, directories)
 	if err != nil {
-		return UploadReport{}, err
-	}
-	rootChildren, err := dirs.List(ctx, normalized)
-	if err != nil {
-		return UploadReport{}, err
-	}
-	plans[""] = directoryPlan{remotePath: normalized, parentID: itemIdentityOf(mkdirItem), children: childMap(rootChildren)}
-
-	for _, dir := range directories {
-		remoteDir := normalized + "/" + dir
-		mkdirItem, err := dirs.Mkdir(ctx, remoteDir, true)
-		if err != nil {
-			return UploadReport{}, err
-		}
-		children, err := dirs.List(ctx, remoteDir)
-		if err != nil {
-			return UploadReport{}, err
-		}
-		plans[dir] = directoryPlan{remotePath: remoteDir, parentID: itemIdentityOf(mkdirItem), children: childMap(children)}
+		return report, err
 	}
 
-	// Phase two: per-file worker pool. Targets are constructed from the
-	// directory listing map, avoiding a per-file ResolveUploadTarget walk.
+	// Phase two: skip existing files before dispatch, so the progress total
+	// counts only the files which will actually be uploaded.
+	type task struct {
+		file   localFile
+		target remote.UploadTarget
+	}
+	tasks := make([]task, 0, len(files))
+	var total int64
+	for _, file := range files {
+		path := normalized + "/" + file.Relative
+		plan := plans[parentDirectory(path)]
+		name := baseName(file.Relative)
+		target := remote.UploadTarget{RemotePath: path, ParentID: plan.ID, Name: name}
+		if existing, found := plan.Children[name]; found {
+			if existing.Type != "file" || existing.ID == "" || opts.Overwrite && existing.Rev == "" {
+				sortUploadReport(&report)
+				return report, apperr.Wrap(apperr.Remote, "upload tree", "remote conflict: "+path, errors.New("invalid overwrite target"))
+			}
+			if !opts.Overwrite {
+				report.Skipped = append(report.Skipped, Skipped{Path: file.Relative, Reason: SkipExists})
+				continue
+			}
+			target.Existing = &existing
+		}
+		size := file.Info.Size()
+		if size < 0 || size > math.MaxInt64-total {
+			sortUploadReport(&report)
+			return report, localWalkError("invalid total upload size")
+		}
+		total += size
+		tasks = append(tasks, task{file: file, target: target})
+	}
+	if progress != nil {
+		progress.Started(total)
+	}
+	fileProgress := &treeProgress{parent: progress}
 	var mu sync.Mutex
-	report := UploadReport{Completed: make([]CompletedUpload, 0), Skipped: skipped}
-	poolErr := runPool(ctx, opts.Jobs, makeTasks(len(files), func(index int) func(context.Context) error {
+	poolErr := runPool(ctx, opts.Jobs, makeTasks(len(tasks), func(index int) func(context.Context) error {
 		return func(taskCtx context.Context) error {
-			file := files[index]
-			dir := parentDirectory(file.Relative)
-			plan := plans[dir]
-			name := baseName(file.Relative)
-			existing, found := plan.children[name]
-			if found {
-				if existing.Type == "directory" {
-					return apperr.Wrap(apperr.Remote, "upload tree", "remote conflict: "+plan.remotePath+"/"+name, errors.New("a same-named remote directory exists"))
-				}
-				if !opts.Overwrite {
-					mu.Lock()
-					report.Skipped = append(report.Skipped, Skipped{Path: file.Relative, Reason: SkipExists})
-					mu.Unlock()
-					return nil
-				}
-			}
-			target := remote.UploadTarget{
-				RemotePath: plan.remotePath + "/" + name,
-				ParentID:   plan.parentID,
-				Name:       name,
-				Existing:   existingOrNil(existing, found),
-			}
-			result, err := uploader.Put(taskCtx, file.Absolute, target, opts.Overwrite, advancedOnlyUpload{parent: progress})
+			file := tasks[index].file
+			result, err := uploader.PutTreeFile(taskCtx, file.Absolute, file.Info, tasks[index].target, opts.Overwrite, fileProgress)
 			if err != nil {
 				return err
 			}
@@ -180,26 +171,4 @@ func baseName(relative string) string {
 		return relative[index+1:]
 	}
 	return relative
-}
-
-func childMap(children []anyshare.Item) map[string]anyshare.Item {
-	result := make(map[string]anyshare.Item, len(children))
-	for _, child := range children {
-		result[child.Name] = child
-	}
-	return result
-}
-
-func itemIdentityOf(item anyshare.Item) string {
-	if item.ID != "" {
-		return item.ID
-	}
-	return item.DocID
-}
-
-func existingOrNil(item anyshare.Item, found bool) *anyshare.Item {
-	if !found {
-		return nil
-	}
-	return &item
 }

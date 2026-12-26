@@ -79,6 +79,19 @@ func NewUploader(server string, api UploadAPI, remoteVerifier RemoteVerifier, st
 
 // Put uploads one local regular file to a previously resolved target.
 func (u *Uploader) Put(ctx context.Context, localPath string, target remote.UploadTarget, overwrite bool, progress Progress) (Result, error) {
+	return u.put(ctx, localPath, nil, target, overwrite, progress)
+}
+
+// PutTreeFile verifies the source against the directory walk and refuses
+// symlinks in parent components before handing it to the regular upload flow.
+func (u *Uploader) PutTreeFile(ctx context.Context, localPath string, expected os.FileInfo, target remote.UploadTarget, overwrite bool, progress Progress) (Result, error) {
+	if expected == nil || !expected.Mode().IsRegular() {
+		return Result{}, uploadError(apperr.Local, "inspect upload file", errors.New("missing regular file identity"))
+	}
+	return u.put(ctx, localPath, expected, target, overwrite, progress)
+}
+
+func (u *Uploader) put(ctx context.Context, localPath string, expected os.FileInfo, target remote.UploadTarget, overwrite bool, progress Progress) (Result, error) {
 	abs, err := filepath.Abs(localPath)
 	if err != nil {
 		return Result{}, uploadError(apperr.Local, "resolve local upload path", err)
@@ -87,14 +100,14 @@ func (u *Uploader) Put(ctx context.Context, localPath string, target remote.Uplo
 	if err != nil {
 		return Result{}, err
 	}
-	key := StateKey(u.Server, normalized, abs)
 	if u == nil || u.API == nil || u.Remote == nil || u.States == nil {
 		return Result{}, uploadError(apperr.Local, "configure upload", errors.New("missing upload dependency"))
 	}
+	key := StateKey(u.Server, normalized, abs)
 	var result Result
 	err = u.States.WithUploadLock(ctx, key, func() error {
 		var inner error
-		result, inner = u.putLocked(ctx, abs, key, normalized, target, overwrite, progress)
+		result, inner = u.putLocked(ctx, abs, key, normalized, expected, target, overwrite, progress)
 		return inner
 	})
 	if err != nil {
@@ -103,8 +116,8 @@ func (u *Uploader) Put(ctx context.Context, localPath string, target remote.Uplo
 	return result, nil
 }
 
-func (u *Uploader) putLocked(ctx context.Context, abs, key, normalized string, target remote.UploadTarget, overwrite bool, progress Progress) (Result, error) {
-	file, fingerprint, err := OpenFingerprint(abs)
+func (u *Uploader) putLocked(ctx context.Context, abs, key, normalized string, expected os.FileInfo, target remote.UploadTarget, overwrite bool, progress Progress) (Result, error) {
+	file, fingerprint, err := openFingerprint(abs, expected)
 	if err != nil {
 		return Result{}, err
 	}

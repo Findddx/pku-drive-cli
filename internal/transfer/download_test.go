@@ -61,6 +61,11 @@ func (f *fakeBatchDownloader) GetAt(_ context.Context, item anyshare.Item, root 
 	if relativePath == f.errAt {
 		return download.Result{}, f.err
 	}
+	if progress != nil {
+		progress.Started(item.Size)
+		progress.Advanced(item.Size)
+		progress.Finished()
+	}
 	if hasResult {
 		return result, nil
 	}
@@ -146,9 +151,13 @@ func TestDownloadTreeSkipExistingWithoutOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	report, err := DownloadTree(context.Background(), tree, downloader, "/src", dst, Options{Jobs: 1}, nil)
+	progress := new(recordingProgress)
+	report, err := DownloadTree(context.Background(), tree, downloader, "/src", dst, Options{Jobs: 1}, progress)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(progress.started, []int64{50}) || !reflect.DeepEqual(progress.advanced, []int64{20, 30}) || progress.finished != 1 {
+		t.Fatalf("progress includes skipped bytes or per-file start/finish: %+v", progress)
 	}
 	if len(report.Completed) != 2 || len(report.Skipped) != 1 || report.Skipped[0].Path != "a.csv" || report.Skipped[0].Reason != SkipExists {
 		t.Fatalf("completed=%d skipped=%v", len(report.Completed), report.Skipped)
@@ -209,10 +218,52 @@ func TestDownloadTreeStopsAtFirstFileError(t *testing.T) {
 func TestDownloadTreeMissingLocalDirIsLocalError(t *testing.T) {
 	tree := &fakeRemoteTree{roots: map[string][]anyshare.Item{"/src": treeItems()}}
 	downloader := new(fakeBatchDownloader)
-	_, err := DownloadTree(context.Background(), tree, downloader, "/src", filepath.Join(t.TempDir(), "missing"), Options{Jobs: 1}, nil)
-	var appErr *apperr.Error
-	if !errors.As(err, &appErr) || appErr.Category != apperr.Local {
-		t.Fatalf("err=%v want Local", err)
+	for _, dst := range []string{"", filepath.Join(t.TempDir(), "missing")} {
+		_, err := DownloadTree(context.Background(), tree, downloader, "/src", dst, Options{Jobs: 1}, nil)
+		var appErr *apperr.Error
+		if !errors.As(err, &appErr) || appErr.Category != apperr.Local || len(tree.calls) != 0 {
+			t.Fatalf("dst=%q err=%v calls=%v, want local error before listing", dst, err, tree.calls)
+		}
+	}
+}
+
+func TestDownloadTreeNeverSkipsNonRegularDestination(t *testing.T) {
+	for _, kind := range []string{"directory", "link"} {
+		t.Run(kind, func(t *testing.T) {
+			dst := t.TempDir()
+			target := filepath.Join(dst, "a.csv")
+			if kind == "directory" {
+				if err := os.Mkdir(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Symlink("missing", target); err != nil {
+				t.Fatal(err)
+			}
+			tree := &fakeRemoteTree{roots: map[string][]anyshare.Item{"/src": treeItems()}}
+			downloader := new(fakeBatchDownloader)
+			report, err := DownloadTree(context.Background(), tree, downloader, "/src", dst, Options{Jobs: 4}, nil)
+			if apperr.ExitCode(err) != 6 || len(report.Skipped) != 0 || len(downloader.gets) != 0 {
+				t.Fatalf("err=%v report=%+v downloads=%v", err, report, downloader.gets)
+			}
+		})
+	}
+}
+
+func TestDownloadTreeFileRootAndOutsidePath(t *testing.T) {
+	tree := &fakeRemoteTree{roots: map[string][]anyshare.Item{
+		"/src/a.csv": treeItems()[:1],
+		"/other":     treeItems()[:1],
+	}}
+	downloader := new(fakeBatchDownloader)
+	dst := t.TempDir()
+	if _, err := DownloadTree(context.Background(), tree, downloader, "/src/a.csv", dst, Options{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DownloadTree(context.Background(), tree, downloader, "/other", dst, Options{}, nil); apperr.ExitCode(err) != 4 {
+		t.Fatalf("item outside requested root must fail: %v", err)
+	}
+	if !reflect.DeepEqual(downloader.gets, []string{"a.csv"}) {
+		t.Fatalf("unexpected downloads: %v", downloader.gets)
 	}
 }
 

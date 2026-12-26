@@ -123,3 +123,41 @@ func TestRunPoolEmptyTaskList(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestRunPoolFirstFailureSurvivesParentCancelDuringDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	failure := errors.New("file failed")
+	err := runPool(ctx, 2, []func(context.Context) error{
+		func(context.Context) error {
+			<-ready
+			return failure
+		},
+		func(workerCtx context.Context) error {
+			close(ready)
+			<-workerCtx.Done()
+			cancel()
+			return workerCtx.Err()
+		},
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("got %v, want first file failure", err)
+	}
+}
+
+func TestRunPoolObservesCancellationWithoutPendingWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := runPool(ctx, 1, []func(context.Context) error{
+		func(context.Context) error {
+			cancel()
+			return nil
+		},
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("last task canceled: %v", err)
+	}
+	if err := runPool(ctx, 4, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("empty pool: %v", err)
+	}
+}

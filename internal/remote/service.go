@@ -137,39 +137,43 @@ func (s *Service) Mkdir(ctx context.Context, path string, parents bool) (anyshar
 			return anyshare.Item{}, notFound(childPath)
 		}
 
-		created, createErr := s.documents.CreateDir(ctx, current.ID, name)
-		if createErr == nil {
-			created.Name = name
-			created.Type = "directory"
-			current = visibleItem(created, childPath)
-			currentPath = childPath
-			continue
+		current, err = r.createDirectory(ctx, current.ID, name, childPath)
+		if err != nil {
+			return anyshare.Item{}, err
 		}
-		if !ambiguousCreateError(createErr) {
-			return anyshare.Item{}, createErr
-		}
-		// CreateDir is non-idempotent. A relist reconciles a lost response or
-		// concurrent creator, rather than issuing another request.
-		r.invalidate(current.ID)
-		children, listErr := r.childrenAt(ctx, current.ID)
-		if listErr != nil {
-			return anyshare.Item{}, createErr
-		}
-		child, found, reconcileErr := exactChild(children, name)
-		if reconcileErr != nil {
-			return anyshare.Item{}, reconcileErr
-		}
-		if found {
-			if child.Type != "directory" {
-				return anyshare.Item{}, remoteConflict("mkdir", childPath)
-			}
-			current = visibleItem(child, childPath)
-			currentPath = childPath
-			continue
-		}
-		return anyshare.Item{}, createErr
+		currentPath = childPath
 	}
 	return current, nil
+}
+
+func (r *resolver) createDirectory(ctx context.Context, parentID, name, childPath string) (anyshare.Item, error) {
+	created, createErr := r.documents.CreateDir(ctx, parentID, name)
+	if createErr == nil {
+		created.Name = name
+		created.Type = "directory"
+		return visibleItem(created, childPath), nil
+	}
+	if !ambiguousCreateError(createErr) {
+		return anyshare.Item{}, createErr
+	}
+	// CreateDir is non-idempotent. Reconcile a lost response or concurrent
+	// creator by relisting the parent, never by replaying the request.
+	r.invalidate(parentID)
+	children, listErr := r.childrenAt(ctx, parentID)
+	if listErr != nil {
+		return anyshare.Item{}, createErr
+	}
+	child, found, err := exactChild(children, name)
+	if err != nil {
+		return anyshare.Item{}, err
+	}
+	if !found {
+		return anyshare.Item{}, createErr
+	}
+	if child.Type != "directory" {
+		return anyshare.Item{}, remoteConflict("mkdir", childPath)
+	}
+	return visibleItem(child, childPath), nil
 }
 
 // Delete resolves path once and deletes that exact object ID. Files do not

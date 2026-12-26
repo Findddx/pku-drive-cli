@@ -193,3 +193,45 @@ func TestWalkFilesEachDirectoryListedExactlyOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestWalkFilesRejectsInvalidDirectoryIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		children []anyshare.Item
+	}{
+		{"cycle to root", []anyshare.Item{directory("d1", "again")}},
+		{"cycle to ancestor", []anyshare.Item{directory("lib", "back")}},
+		{"missing id", []anyshare.Item{directory("", "missing")}},
+		{"aliased directory", []anyshare.Item{directory("d2", "one"), directory("d2", "two")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			docs, svc := walkTree()
+			docs.setChildren("d1", tc.children)
+			files, err := svc.WalkFiles(context.Background(), "/Library/alpha")
+			assertRemoteError(t, err)
+			if files != nil || docs.listCount("lib") != 1 || docs.listCount("d1") != 1 || docs.listCount("") != 0 {
+				t.Fatalf("invalid directory was followed: files=%v lists=%v", files, docs.lists)
+			}
+		})
+	}
+}
+
+func TestWalkFilesRejectsInvalidEntryNames(t *testing.T) {
+	for _, name := range []string{"", ".", "..", "other/file", "nul\x00byte"} {
+		docs, svc := walkTree()
+		docs.setChildren("lib", []anyshare.Item{file("f", name)})
+		if _, err := svc.WalkFiles(context.Background(), "/Library"); apperr.ExitCode(err) != 4 {
+			t.Fatalf("name=%q err=%v, want remote error", name, err)
+		}
+	}
+}
+
+func TestWalkFilesCanceledBeforeResolution(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	docs, svc := walkTree()
+	_, err := svc.WalkFiles(ctx, "/Library")
+	if !errors.Is(err, context.Canceled) || apperr.ExitCode(err) != 130 || docs.entryCalls() != 0 {
+		t.Fatalf("err=%v entry calls=%d", err, docs.entryCalls())
+	}
+}
