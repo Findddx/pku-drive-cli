@@ -10,20 +10,20 @@
 ### Debian / Ubuntu
 
 ```bash
-curl -LO https://github.com/Findddx/pku-drive-cli/releases/download/v0.3.0/pku-drive-cli_0.3.0-1_amd64.deb
-curl -LO https://github.com/Findddx/pku-drive-cli/releases/download/v0.3.0/SHA256SUMS
-grep '  pku-drive-cli_0.3.0-1_amd64.deb$' SHA256SUMS | sha256sum -c -
-sudo apt install ./pku-drive-cli_0.3.0-1_amd64.deb
+curl -LO https://github.com/Findddx/pku-drive-cli/releases/download/v0.4.0/pku-drive-cli_0.4.0-1_amd64.deb
+curl -LO https://github.com/Findddx/pku-drive-cli/releases/download/v0.4.0/SHA256SUMS
+grep '  pku-drive-cli_0.4.0-1_amd64.deb$' SHA256SUMS | sha256sum -c -
+sudo apt install ./pku-drive-cli_0.4.0-1_amd64.deb
 pku-drive version
 ```
 
 ### 其他 Linux amd64 发行版
 
 ```bash
-curl -LO https://github.com/Findddx/pku-drive-cli/releases/download/v0.3.0/pku-drive-cli-0.3.0-linux-amd64.tar.gz
-curl -LO https://github.com/Findddx/pku-drive-cli/releases/download/v0.3.0/SHA256SUMS
-grep '  pku-drive-cli-0.3.0-linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
-sudo tar -xzf pku-drive-cli-0.3.0-linux-amd64.tar.gz --strip-components=1 -C /
+curl -LO https://github.com/Findddx/pku-drive-cli/releases/download/v0.4.0/pku-drive-cli-0.4.0-linux-amd64.tar.gz
+curl -LO https://github.com/Findddx/pku-drive-cli/releases/download/v0.4.0/SHA256SUMS
+grep '  pku-drive-cli-0.4.0-linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
+sudo tar -xzf pku-drive-cli-0.4.0-linux-amd64.tar.gz --strip-components=1 -C /
 /usr/local/bin/pku-drive version
 ```
 
@@ -143,60 +143,32 @@ pku-drive rm '/个人文档/课题/report.csv'
 pku-drive rm '/个人文档/课题/旧数据' --recursive
 ```
 
-### 递归下载/上传目录
+### 递归下载与上传
 
-`get --recursive` 与 `put --recursive` 按整棵目录树传输。布局是 **rsync 式**：源目录的直接
-子项落在目标的顶层，不创建以源目录名命名的子目录：
+`--recursive` 会将源目录的内容直接放入目标目录，保留子目录结构。下载前先创建本地
+目标目录。上传时，工具会在指定的文档库内逐级创建所需目录。
 
 ```bash
 mkdir -p ./dst
-pku-drive get --recursive '/个人文档/课题' ./dst
-# 产生 ./dst/report.csv、./dst/数据/a.csv（而不是 ./dst/课题/...）
-
-pku-drive put --recursive ./backup '/个人文档/备份'
-# 网盘上产生 /个人文档/backup 的每个文件（而不是 /个人文档/备份/backup/...）
-```
-
-两方向都可以加 `--jobs=N`（1..64，默认 1 即严格串行）并发传输单个文件：
-
-```bash
 pku-drive get --recursive '/个人文档/课题' ./dst --jobs=4
-pku-drive put --recursive ./backup '/个人文档/备份' --jobs=4 --json
+# /个人文档/课题/数据/a.csv 保存为 ./dst/数据/a.csv
+
+pku-drive put --recursive ./backup '/个人文档/备份' --jobs 4 --json
+# ./backup/数据/a.csv 上传到 /个人文档/备份/数据/a.csv
 ```
 
-`--jobs` 是带值 flag，遵循 Go `flag` 包的标准行为：`--jobs=4` 在任何位置都可靠；
-`--jobs 4`（空格形式）只有当值紧跟在 flag 后面时才有效——若 flag 写在位置参数之后
-（例如 `get --recursive '/a/b' ./dst --jobs 4`），重排逻辑会把紧跟的 `'/a/b'` 当作
-`--jobs` 的值导致解析失败退出 2。建议统一使用 `--jobs=4` 等号写法。
+- **同名文件默认跳过**，只按路径判断，不比较内容或修改时间。中断后可以重跑原命令。
+  需要更新已有文件时加 `--overwrite`。单文件命令遇到同名文件仍会报错。
+- `--jobs` 设置同时传输的文件数，范围 1 到 64，默认 1。支持 `--jobs=4` 和 `--jobs 4`，
+  可放在路径前后。仅递归传输接受此选项。加 `--quiet` 可关闭进度显示。
+- 上传会跳过目录内的符号链接。两种方向都只传文件，不复制空目录。可以指定整个文档库
+  （如 `'/个人文档'`），不允许直接递归访问网盘根目录 `/`。`get --share` 仍使用分享文件选择功能。
+- 首次出错时，工具停止分发新任务并取消其余传输。已完成的文件保留。加 `--json` 可查看
+  `downloads` 或 `uploads` 和 `skipped` 列表。跳过原因包括 `exists` 与 `symlink`。
+  退出码见[故障排查](docs/troubleshooting.md#json-与退出码)。
 
-不对称的目标目录约定（与单文件命令一致）：
-
-- **get 的本地目录必须已存在**：工具全程以不跟随符号链接的安全方式绑定目标目录，
-  不会替你创建本地路径（`O_NOFOLLOW` 安全姿态）。
-- **put 的远端目录不存在时自动逐级创建**：复用 `mkdir --parents` 的创建与冲突和解
-  纪律，绝不重复发送非幂等创建请求。
-
-下载目标可以是移动硬盘或其他挂载的文件系统（ext4、XFS、tmpfs、NTFS、exFAT、FAT32
-等），单文件与递归下载均适用。其中 NTFS/exFAT/FAT32 不保留 POSIX 权限位，下载的文件
-无法保持仅属主可读的 `0600` 权限（实际权限由挂载参数决定，常见为 `0755`）；相关行为与
-排查见[故障排查](docs/troubleshooting.md#文件传输与删除)。要求数据盘上的文件权限私有时，
-请使用 ext4/XFS。
-
-已存在同名文件默认**跳过**并计入 `skipped`（原因 `exists`），加 `--overwrite` 才覆盖。
-这与单文件 get/put 无 `--overwrite` 时直接报错不同：跳过语义让中断后**重跑同一命令即可
-续传**——已完成的文件自动跳过，只有剩余文件继续传输。上传侧的本地符号链接同样跳过
-（原因 `symlink`，不跟随）；本地空目录不会在网盘创建。整库路径（如 `'/个人文档'`）
-允许递归；虚拟根 `'/'` 拒绝（用法错误）。
-
-部分失败契约：批内在**第一个文件错误**处停止，退出码等于该错误的类别（remote=4 /
-network=5 / local=6 / integrity=7 / interrupted=130）。错误消息包含已完成数量，
-`--json` 失败体额外携带已完成（`downloads`/`uploads`）与跳过（`skipped`）列表，
-脚本可据此增量重跑：
-
-```jsonc
-{"ok":false,"category":"network","message":"download stopped after 1 completed file(s); ...",
- "downloads":[...],"skipped":[]}
-```
+下载到 NTFS、exFAT 或 FAT32 时，挂载选项可能允许其他用户读取文件。部分挂载不支持原子覆盖。
+详见[移动硬盘下载说明](docs/troubleshooting.md#移动硬盘下载)。
 
 ## 下载分享链接
 

@@ -26,3 +26,13 @@ Release 中的系统 SPKI pin 是通过独立渠道核验后分发的公开信�
 本地测试证书和测试 pin。
 
 提交即表示贡献内容按本仓库的 [MIT License](LICENSE) 授权。
+
+## 验证发布包
+
+更新 `Makefile` 的版本号和 README 安装示例后，推送匹配该版本的分支（例如
+`release/v0.4.0`）。CI 使用项目最低 Go 版本执行常规检查，并使用稳定版 Go 额外验证
+登录回调、FAT32、exFAT 和 NTFS 磁盘镜像下载，再运行 `make package`。
+
+`packaging/object-pin.json` 仅包含已发布的公共对象存储信任锚，与 v0.3.0 安装包一致。
+轮换时须通过独立渠道核验新指纹。候选包作为 `linux-amd64` 构件保留 7 天。
+发布前确认两个任务均通过，标签与构件来自同一提交，再一同上传两个安装包与 `SHA256SUMS`。
