@@ -40,11 +40,16 @@ func TestCallbackAcceptsExactlyOneMatchingState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, readErr := io.Copy(io.Discard, good.Body)
 	good.Body.Close()
+	if readErr != nil || good.StatusCode != http.StatusOK || !good.Close {
+		t.Fatalf("terminal callback status=%d close=%t readErr=%v", good.StatusCode, good.Close, readErr)
+	}
 	if got := <-result; got != "good-code" {
 		t.Fatalf("code=%q", got)
 	}
-	if _, err := http.Get(cb.RedirectURI() + "?code=second&state=right-state"); err == nil {
+	if duplicate, err := http.Get(cb.RedirectURI() + "?code=second&state=right-state"); err == nil {
+		duplicate.Body.Close()
 		t.Fatal("duplicate callback reached server after terminal result")
 	}
 }

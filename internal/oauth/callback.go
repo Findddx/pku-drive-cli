@@ -53,6 +53,9 @@ func ListenCallback(redirectURI string) (*Callback, error) {
 		done: make(chan struct{}), stateReady: make(chan struct{}),
 	}
 	callback.server = &http.Server{Handler: http.HandlerFunc(callback.handle)}
+	// This loopback server is single-use. An idle connection must not accept
+	// another request after the terminal callback closes the listener.
+	callback.server.SetKeepAlivesEnabled(false)
 	go func() {
 		_ = callback.server.Serve(listener)
 	}()
@@ -193,12 +196,13 @@ func (c *Callback) handle(w http.ResponseWriter, r *http.Request) {
 		writeCallbackPage(w, http.StatusConflict, "授权失败：回调已处理")
 		return
 	}
+	// Stop accepting connections before publishing the result to Wait.
+	_ = c.listener.Close()
 	writeCallbackPage(w, status, message)
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
 	c.result <- result
-	_ = c.listener.Close()
 }
 
 func writeCallbackPage(w http.ResponseWriter, status int, message string) {

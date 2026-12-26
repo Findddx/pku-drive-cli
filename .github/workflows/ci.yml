@@ -46,7 +46,9 @@ jobs:
           go-version: stable
           cache: false
       - name: Test with the release toolchain
-        run: CGO_ENABLED=0 go test ./...
+        run: |
+          CGO_ENABLED=0 go test ./...
+          go test -race -count=30 -run '^TestCallback(AcceptsExactlyOneMatchingState|ConcurrentTerminalRequestsConsumeOneResult)$' ./internal/oauth
       - name: Exercise downloads on removable volume filesystems
         run: |
           sudo apt-get update -qq
